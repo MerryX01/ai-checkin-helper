@@ -3,6 +3,7 @@
 面板完全由平台注册表生成：注册一个新平台，界面自动多出一张卡片和一个设置面板，
 这里不需要任何改动。
 """
+import math
 import os
 import queue
 import subprocess
@@ -76,6 +77,7 @@ class SignInApp:
                     else tk.StringVar(value=str(self.form[spec.key][fld.key]))
                 )
 
+        self._build_backdrop()
         self._build_layout()
         self._refresh_cards()
         self._select(self.current)
@@ -146,37 +148,11 @@ class SignInApp:
     # ------------------------------------------------------------ 布局
     def _build_layout(self) -> None:
         self.root.grid_columnconfigure(0, weight=1)
-        self.root.grid_rowconfigure(1, weight=3)
-        self.root.grid_rowconfigure(4, weight=1, minsize=self.P(96))
-
-        header = tk.Frame(self.root, bg=COLORS["bg"])
-        header.grid(row=0, column=0, sticky="ew", padx=self.P(20), pady=(self.P(16), self.P(6)))
-        header.grid_columnconfigure(0, weight=1)
-
-        title = tk.Label(header, text=TITLE_PREFIX, font=self.font(18, True),
-                         bg=COLORS["bg"], fg=COLORS["text"], anchor="w")
-        title.grid(row=0, column=0, sticky="w")
-        subtitle = tk.Label(header, text="勾选要挂的平台，填好凭证，一键签到；也可以设成每天定点自动跑",
-                            font=self.font(9), bg=COLORS["bg"], fg=COLORS["muted"], anchor="w")
-        subtitle.grid(row=1, column=0, sticky="w", pady=(self.P(2), 0))
-
-        right = tk.Frame(header, bg=COLORS["bg"])
-        right.grid(row=0, column=1, rowspan=2, sticky="e")
-        path_label = tk.Label(right, text="配置：" + self.path, font=self.font(8),
-                              bg=COLORS["bg"], fg=COLORS["muted"])
-        path_label.pack(anchor="e")
-        open_btn = tk.Button(right, text="打开项目文件夹", font=self.font(8), bd=0,
-                             bg=COLORS["bg"], fg=COLORS["accent"], activebackground=COLORS["bg"],
-                             activeforeground=COLORS["text"], cursor="hand2",
-                             command=self._open_project_dir)
-        open_btn.pack(anchor="e", pady=(self.P(2), 0))
-        open_btn.bind("<Enter>", lambda _e: open_btn.configure(fg=COLORS["accent2"]))
-        open_btn.bind("<Leave>", lambda _e: open_btn.configure(fg=COLORS["accent"]))
-        tk.Label(right, text=f"v{VERSION}", font=self.font(8),
-                 bg=COLORS["bg"], fg=COLORS["muted"]).pack(anchor="e")
+        self.root.grid_rowconfigure(0, weight=3)
+        self.root.grid_rowconfigure(3, weight=1, minsize=self.P(96))
 
         body = tk.Frame(self.root, bg=COLORS["bg"])
-        body.grid(row=1, column=0, sticky="nsew", padx=self.P(20))
+        body.grid(row=0, column=0, sticky="nsew", padx=self.P(20), pady=(self.P(78), 0))
         body.grid_columnconfigure(0, weight=0, minsize=self.P(300))
         body.grid_columnconfigure(1, weight=1)
         body.grid_rowconfigure(0, weight=1)
@@ -216,7 +192,7 @@ class SignInApp:
         # ③ 每天自动
         schedule = tk.Frame(self.root, bg=COLORS["card"], highlightthickness=1,
                             highlightbackground=COLORS["border"])
-        schedule.grid(row=2, column=0, sticky="ew", padx=self.P(20), pady=(self.P(12), 0))
+        schedule.grid(row=1, column=0, sticky="ew", padx=self.P(20), pady=(self.P(12), 0))
         tk.Label(schedule, text="③ 每天自动", font=self.font(11, True), bg=COLORS["card"],
                  fg=COLORS["accent"]).pack(side="left", padx=(self.P(14), self.P(10)), pady=self.P(10))
         tk.Entry(schedule, textvariable=self.time_var, font=self.font(10), width=6,
@@ -234,7 +210,7 @@ class SignInApp:
 
         # 操作行
         actions = tk.Frame(self.root, bg=COLORS["bg"])
-        actions.grid(row=3, column=0, sticky="ew", padx=self.P(20), pady=(self.P(10), self.P(6)))
+        actions.grid(row=2, column=0, sticky="ew", padx=self.P(20), pady=(self.P(10), self.P(6)))
         ttk.Checkbutton(actions, text="试运行（只打印将要发出的请求，不真签到）",
                         variable=self.dry_var, style="Bg.TCheckbutton").pack(side="left")
         self._button(actions, "保存配置", self._save_clicked, primary=False).pack(side="left", padx=self.P(12))
@@ -248,7 +224,7 @@ class SignInApp:
 
         # 日志
         log_wrap = tk.Frame(self.root, bg=COLORS["bg"])
-        log_wrap.grid(row=4, column=0, sticky="nsew", padx=self.P(20), pady=(0, self.P(14)))
+        log_wrap.grid(row=3, column=0, sticky="nsew", padx=self.P(20), pady=(0, self.P(14)))
         log_wrap.grid_columnconfigure(0, weight=1)
         log_wrap.grid_rowconfigure(0, weight=1)
         self.log = tk.Text(log_wrap, font=self.font(9), bg=COLORS["inset"], fg=COLORS["text"],
@@ -266,6 +242,137 @@ class SignInApp:
         # flash 最后创建 = 最高优先级：新日志先闪主色再沉回本色
         self.log.tag_configure("flash", foreground=COLORS["text"])
         self.log.configure(state="disabled")
+
+    # ------------------------------------------------------------ 背景画布
+    def _build_backdrop(self) -> None:
+        """全窗背景画布：最先创建 = 垫在最底层，所有面板都压在它上面。
+
+        动效预算（性能红线）：
+        - 静态层（渐变 / 极光光晕 / 青蓝网格 / 标题文字）只在窗口尺寸变化时重画一次；
+        - 动画只有十几个 2-3px 的上升粒子，逐像素去重，单帧几乎零重绘。
+        """
+        import random
+        self.backdrop = tk.Canvas(self.root, bg=COLORS["bg"], highlightthickness=0, bd=0)
+        self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
+        self.backdrop.bind("<Configure>", self._on_backdrop_configure)
+        self._bd_size = (0, 0)
+        self._rnd = random.Random(20261117)
+
+    def _on_backdrop_configure(self, event) -> None:
+        if event.width < 80 or event.height < 60:
+            return
+        if (event.width, event.height) == self._bd_size:
+            return
+        self._bd_size = (event.width, event.height)
+        w, h = event.width, event.height
+        try:
+            self.backdrop.delete("all")
+        except tk.TclError:
+            return
+
+        # 1) 纵向海渊渐变：亮海面 → 海底
+        bands = 36
+        for i in range(bands):
+            t = i / (bands - 1)
+            if t < 0.45:
+                col = theme.mix("#0E2C4A", COLORS["bg"], t / 0.45)
+            else:
+                col = theme.mix(COLORS["bg"], "#061725", (t - 0.45) / 0.55)
+            y0 = t * h
+            self.backdrop.create_rectangle(0, y0, w, (t + 1) / bands * h + 0.5,
+                                           fill=col, outline="")
+        # 2) 两团极光光晕（同心圆环近似径向渐变，静态一次画完）
+        self._glow(0.30 * w, 0.16 * h, 0.42 * w, 0.36 * h, "#2B8FB8", strength=0.40)
+        self._glow(0.82 * w, 0.80 * h, 0.36 * w, 0.32 * h, "#2FBFAE", strength=0.30)
+        # 3) 极淡的青蓝参考网格
+        grid_col = theme.mix(COLORS["bg"], COLORS["accent"], 0.07)
+        step = self.P(56)
+        x = step
+        while x < w:
+            self.backdrop.create_line(x, 0, x, h, fill=grid_col)
+            x += step
+        y = step
+        while y < h:
+            self.backdrop.create_line(0, y, w, y, fill=grid_col)
+            y += step
+
+        # 4) 标题区直接画在背景上（无面板遮挡，极光直接衬在标题后面）
+        font_title = self.font(18, True)
+        font_sub = self.font(9)
+        font_small = self.font(8)
+        self.backdrop.create_text(self.P(24), self.P(10), anchor="nw", text=TITLE_PREFIX,
+                                  font=font_title, fill=COLORS["text"])
+        self.backdrop.create_text(self.P(24), self.P(46), anchor="nw",
+                                  text="勾选要挂的平台，填好凭证，一键签到；也可以设成每天定点自动跑",
+                                  font=font_sub, fill=COLORS["muted"])
+        self.backdrop.create_text(w - self.P(24), self.P(10), anchor="ne",
+                                  text="配置：" + self.path, font=font_small, fill=COLORS["muted"])
+        self.backdrop.create_text(w - self.P(24), self.P(30), anchor="ne",
+                                  text=f"v{VERSION}", font=font_small, fill=COLORS["muted"])
+        self.backdrop.create_text(w - self.P(24), self.P(50), anchor="ne",
+                                  text="打开项目文件夹", font=font_small, fill=COLORS["accent"],
+                                  tags=("openlink",))
+        self.backdrop.tag_bind("openlink", "<Button-1>", lambda _e: self._open_project_dir())
+        self.backdrop.tag_bind("openlink", "<Enter>",
+                               lambda _e: (self.backdrop.itemconfigure("openlink", fill=COLORS["accent2"]),
+                                           self.backdrop.configure(cursor="hand2")))
+        self.backdrop.tag_bind("openlink", "<Leave>",
+                               lambda _e: (self.backdrop.itemconfigure("openlink", fill=COLORS["accent"]),
+                                           self.backdrop.configure(cursor="")))
+        self._start_particles(w, h)
+
+    def _glow(self, cx, cy, rx, ry, color, strength=0.4, rings=6) -> None:
+        """同心椭圆近似径向渐变；先画外环再画内环，内环自然盖在上面。"""
+        for k in range(rings - 1, -1, -1):
+            f = 0.30 + 0.70 * k / max(1, rings - 1)
+            a = strength * (1 - k / max(1, rings - 1)) ** 1.6
+            fill = theme.mix(COLORS["bg"], color, a)
+            self.backdrop.create_oval(cx - rx * f, cy - ry * f, cx + rx * f, cy + ry * f,
+                                      fill=fill, outline="")
+
+    def _start_particles(self, w, h) -> None:
+        """上升粒子：海里缓缓上浮的发光小点（动效只此一种，逐像素去重）。"""
+        rnd = self._rnd
+        self._particles = []
+        for _ in range(12):
+            r = rnd.uniform(1.2, 2.6)
+            item = self.backdrop.create_oval(-10, -10, -8, -8,
+                                             fill=rnd.choice((COLORS["accent"], COLORS["accent2"],
+                                                              "#BFFAFF")),
+                                             outline="",
+                                             stipple="gray50" if r > 1.8 else "")
+            self._particles.append({
+                "item": item, "r": r,
+                "x": rnd.uniform(0.03, 0.97) * w,
+                "y": rnd.uniform(0, h),
+                "vy": rnd.uniform(9, 22),
+                "sway": rnd.uniform(6, 16),
+                "phase": rnd.uniform(0, 6.283),
+            })
+        last_pos: dict = {}
+        last_t = [None]
+
+        def job(t):
+            if last_t[0] is None:
+                last_t[0] = t
+            dt = min(0.2, t - last_t[0])
+            last_t[0] = t
+            canvas = self.backdrop
+            try:
+                for p in self._particles:
+                    p["y"] -= p["vy"] * dt
+                    if p["y"] < -6:
+                        p["y"] = h + 6
+                    x = p["x"] + p["sway"] * math.sin(t * 0.6 + p["phase"])
+                    ix, iy = int(x), int(p["y"])
+                    if last_pos.get(id(p)) == (ix, iy):
+                        continue
+                    last_pos[id(p)] = (ix, iy)
+                    canvas.coords(p["item"], ix - p["r"], iy - p["r"], ix + p["r"], iy + p["r"])
+            except tk.TclError:
+                return False
+            return True
+        self.fx.add(job, key="particles")
 
     def _run_idle_fx(self) -> None:
         """「立即签到」待机呼吸：主色 ↔ 辅色，慢节奏。"""
