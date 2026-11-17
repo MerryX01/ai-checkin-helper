@@ -274,7 +274,7 @@ class SignInApp:
                                 highlightthickness=0, bd=0)
         self.energy.grid(row=1, column=0, sticky="ew", padx=self.P(20))
         self._energy_w = 0
-        self._energy_bands = []
+        self._energy_booted = False
         self.energy.bind("<Configure>", self._on_energy_resize)
 
     def _on_energy_resize(self, event) -> None:
@@ -287,20 +287,73 @@ class SignInApp:
             return
         h = event.height
         # 静态渐变线：accent → accent2 压暗，像一条通电的数据总线
-        n = max(2, event.width // 3)
+        n = max(2, event.width // 4)
         for i in range(n):
             t = i / (n - 1)
             col = theme.mix(theme.mix(COLORS["accent_dim"], COLORS["accent2"], t),
-                            COLORS["bg"], 0.42)
+                            COLORS["bg"], 0.5)
             x0 = i * event.width / n
             x1 = (i + 1) * event.width / n + 0.5
             self.energy.create_rectangle(x0, 0, x1, h, fill=col, outline="")
-        # 两道扫光：主色与辅色错拍循环
-        for j, (color, period) in enumerate(((COLORS["accent"], 4.6), (COLORS["accent2"], 7.9))):
-            band = self.energy.create_rectangle(-20, -1, -10, h + 1, fill=color, outline="")
-            self._energy_bands.append(band)
-            self.fx.sweep(self.energy, band, 0, event.width, -1, h + 1,
-                          period=period, key=("energy", j))
+        if self._energy_booted:
+            # 改窗口大小：环境彗尾直接上岗
+            self._start_comet("energy-a", COLORS["accent"], period=9.0, width=event.width, h=h)
+            self._start_comet("energy-b", COLORS["accent2"], period=14.0, width=event.width, h=h)
+        else:
+            # 开机：一颗亮彗星全宽「通电」扫过一次，再交给慢速环境彗尾
+            self._start_comet("energy-boot", "#7FDFFF", period=0, width=event.width, h=h,
+                              duration=1.0)
+            self._energy_booted = True
+
+    def _start_comet(self, key, color, period, width, h, duration=0.0) -> None:
+        """软彗尾扫光：亮头 + 4 段渐弱拖尾。
+
+        旧版单个硬色块速度 ~435px/s，Tk 实际帧率跟不上就一格一格跳；
+        现在速度 ≤ ~200px/s，拖尾把位移糊成一道光，25fps 下也顺滑。
+        """
+        canvas = self.energy
+        seg = max(26.0, width / 28)
+        head_w = seg * 1.8
+        items = []
+        for i in range(5):
+            fill = color if i == 0 else theme.mix(COLORS["bg"], color, 0.32 / i)
+            items.append(canvas.create_rectangle(-10 * (i + 1) * seg, -1,
+                                                 -10 * (i + 1) * seg + seg, h + 1,
+                                                 fill=fill, outline=""))
+        start = [None]
+        last = [None]
+
+        def job(t):
+            if start[0] is None:
+                start[0] = t
+            elapsed = t - start[0]
+            try:
+                if duration:
+                    # 一次性通电：亮头单程滑过，扫完交棒给环境彗尾
+                    k = min(1.0, elapsed / duration)
+                    e = k * k * (3 - 2 * k)
+                    cx = int(-head_w + (width + head_w * 2) * e)
+                    canvas.coords(items[0], cx - head_w / 2, -1, cx + head_w / 2, h + 1)
+                    if k >= 1.0:
+                        self._start_comet("energy-a", COLORS["accent"], period=9.0,
+                                          width=width, h=h)
+                        self._start_comet("energy-b", COLORS["accent2"], period=14.0,
+                                          width=width, h=h)
+                        return False
+                    return True
+                u = theme.loop(elapsed, period)
+                cx = int(-head_w + (width + head_w * 2) * u)
+                if cx == last[0]:  # 没跨像素就不重绘
+                    return True
+                last[0] = cx
+                canvas.coords(items[0], cx - head_w / 2, -1, cx + head_w / 2, h + 1)
+                for i in range(1, 5):
+                    left = cx - head_w / 2 - i * seg * 0.85
+                    canvas.coords(items[i], left, -1, left + seg * 0.85, h + 1)
+            except tk.TclError:
+                return False
+            return True
+        self.fx.add(job, key=key)
 
     def _run_idle_fx(self) -> None:
         """「立即签到」待机呼吸：主色 ↔ 辅色，慢节奏。"""
