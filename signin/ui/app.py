@@ -80,7 +80,8 @@ class SignInApp:
         self._refresh_cards()
         self._select(self.current)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.fx.fade_in(self.root, ms=280)
+        self.fx.fade_in(self.root, ms=340, rise=self.P(24))
+        self._boot_stagger()
         self._bring_to_front()
         self._write_launch_mark()
 
@@ -427,11 +428,59 @@ class SignInApp:
             b_to, b_from = (COLORS["border_hi"], COLORS["border"]) if entered else (COLORS["border"], COLORS["border_hi"])
             self.fx.transition(entry["card"], "border", b_from, b_to, ms=130, key=("hover-bd", key))
 
+    def _boot_stagger(self) -> None:
+        """软件级启动序列：平台卡先隐入底色，再逐张错峰点亮。
+
+        与能量条的「通电」扫光同期发生——现代桌面软件 opening 的感觉。
+        点亮期间 _refresh_cards 跳过视觉写入，避免和过渡动画打架。
+        """
+        self._booting = True
+        for i, spec in enumerate(platforms.all_specs()):
+            entry = self.panel_cards[spec.key]
+            try:
+                entry["card"].configure(bg=COLORS["bg"], highlightbackground=COLORS["bg"])
+                entry["mark"].configure(fg=COLORS["bg"])
+                entry["name"].configure(fg=COLORS["bg"])
+                entry["status"].configure(fg=COLORS["bg"])
+            except tk.TclError:
+                continue
+            self.root.after(340 + i * 90, lambda k=spec.key: self._boot_reveal(k))
+        self.root.after(340 + len(platforms.all_specs()) * 90 + 320, self._boot_done)
+
+    def _boot_reveal(self, key: str) -> None:
+        entry = self.panel_cards.get(key)
+        if entry is None:
+            return
+        try:
+            on = entry["check"].get()
+            text, color = self._card_status(key)
+            entry["status"].configure(text=f"● {text}" if text else "")
+        except tk.TclError:
+            return
+        self.fx.transition(entry["card"], "bg", COLORS["bg"], COLORS["card"],
+                           ms=240, key=("boot-bg", key))
+        self.fx.transition(entry["card"], "border", COLORS["bg"], COLORS["border"],
+                           ms=240, key=("boot-bd", key))
+        self.fx.transition(entry["mark"], "fg", COLORS["bg"],
+                           COLORS["accent"] if on else COLORS["muted"],
+                           ms=240, key=("boot-mk", key))
+        self.fx.transition(entry["name"], "fg", COLORS["bg"], COLORS["text"],
+                           ms=240, key=("boot-nm", key))
+        self.fx.transition(entry["status"], "fg", COLORS["bg"], color,
+                           ms=240, key=("boot-st", key))
+
+    def _boot_done(self) -> None:
+        self._booting = False
+        self._pulsed_card = None
+        self._refresh_cards()
+
     # ------------------------------------------------------------ 卡片交互
     def _refresh_cards(self) -> None:
         for spec in platforms.all_specs():
             entry = self.panel_cards[spec.key]
             entry["check"].set(bool(self.form["enabled"][spec.key]))
+            if getattr(self, "_booting", False):
+                continue  # 启动序列接管视觉，过渡结束由 _boot_done 统一收尾
             on = entry["check"].get()
             entry["mark"].configure(text="☑" if on else "☐",
                                     fg=COLORS["accent"] if on else COLORS["muted"])
