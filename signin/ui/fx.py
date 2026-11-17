@@ -66,6 +66,35 @@ def disable_uia_for(window) -> bool:
         old_holder[0] = old
         user32.SetWindowLongPtrW(hwnd, GWL_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value)
         _uia_guarded[hwnd] = (cb, old)
+
+        # UIA 客户端也会绕过顶层直接轮询子窗口（Tk 的每个控件都是一个 TkChild
+        # 窗口，都会应答 WM_GETOBJECT），把每个子窗口挂上独立钩子。
+        def make_child_proc(old_child):
+            def child_proc(ch, msg, wp, lp):
+                if msg == WM_GETOBJECT:
+                    return 0
+                return user32.CallWindowProcW(old_child, ch, msg, wp, lp)
+            return child_proc
+
+        enum_proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def on_child(child, _lp):
+            old_child = user32.GetWindowLongPtrW(child, GWL_WNDPROC)
+            if not old_child:
+                return True
+            cb_child = proto(make_child_proc(old_child))
+            user32.SetWindowLongPtrW(child, GWL_WNDPROC,
+                                     ctypes.cast(cb_child, ctypes.c_void_p).value)
+            _uia_guarded[child] = (cb_child, old_child)
+            return True
+
+        cb_enum = enum_proto(on_child)
+        _uia_guarded["enum"] = cb_enum  # 枚举期间保活
+        user32.EnumChildWindows.argtypes = (wintypes.HWND, enum_proto, wintypes.LPARAM)
+        try:
+            user32.EnumChildWindows(hwnd, cb_enum, 0)
+        except Exception:
+            pass
         return True
     except Exception:
         return False  # 平台不支持 / 结构变化：宁可少省电也不能影响功能

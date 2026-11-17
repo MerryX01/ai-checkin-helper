@@ -14,6 +14,12 @@
   吃掉 30-60% CPU（最小化即 0）。现在默认对 WM_GETOBJECT 返回「无对象」，
   客户端即跳过本窗口；确需读屏在 config.json 设 `"ui": {"accessible": true}`。
   实测拦截后稳态 CPU ≈1%（此前同条件 30-76%）。
+- **定位附录**：持续燃烧（窗口可见时 30-60%，与动画无关）用 py-spy 原生栈定位到
+  `UiaRaiseAutomationPropertyChangedEvent`（UIAutomationCore，占 46% 样本）——是本机
+  运行的读屏类/AI 桌面助手在扫描可见窗口的无障碍树，与本工程代码无关：
+  20 行裸 Tk 脚本 + 32 个大字 Label 即可复现 46-61%，最小化立刻归 0。
+  本工程侧已做两件事：动效帧内去重（自身负载 ≈1-2%）+ WM_GETOBJECT 拦截护栏。
+
 - 定位方法：py-spy 原生栈采样发现 `UiaRaiseAutomationPropertyChangedEvent`
   占 46% 样本；最小化/可见对照、裸 Tk 大窗口复现（32 个大字 Label 即可复现 50%+）。
 ## 2.3.1（2026-11-17）
