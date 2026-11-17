@@ -56,6 +56,8 @@ class QuotaDashboard:
         self._build_styles()
         self._build_layout()
         self.fx.fade_in(self.win, ms=240)
+        if not (self.app.cfg.get("ui") or {}).get("accessible", False):
+            fx.disable_uia_for(self.win)
         if autorun:
             self.refresh()
 

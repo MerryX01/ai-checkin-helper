@@ -9,6 +9,7 @@ tkinter 没有合成器，动效全靠逐帧改控件属性（颜色/坐标）�
 环境单测（tests.test_ui_fx 用 FakeRoot/FakeWidget 驱动真引擎）。
 """
 import itertools
+import sys
 import time
 import tkinter as tk
 
@@ -16,6 +17,58 @@ from . import theme
 
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 DOT_FRAMES = ("●", "● ●", "● ● ●", "● ●")
+
+# WM_GETOBJECT 拦截的句柄登记：{hwnd: (回调, 原过程)}。模块级持有引用防 GC。
+_uia_guarded: dict = {}
+
+
+def disable_uia_for(window) -> bool:
+    """给顶层窗口挂 WM_GETOBJECT 拦截，谢绝无障碍(UIA/MSAA)客户端轮询。
+
+    背景：读屏类软件与「能读屏幕」的 AI 桌面助手会持续扫描可见窗口的无障碍树。
+    Tk 每次被询问都要现场重建整棵树，实测窗口可见时吃掉 30-60% CPU
+    （控件越多越贵，最小化即 0）。本界面无读屏需求，默认直接拒绝查询，
+    客户端就会跳过本窗口。确需读屏时在 config.json 设 "ui": {"accessible": true}。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        WM_GETOBJECT = 0x003D
+        GWL_WNDPROC = -4
+        c_ssize_t = ctypes.c_ssize_t
+
+        user32.GetWindowLongPtrW.restype = c_ssize_t
+        user32.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
+        user32.SetWindowLongPtrW.restype = c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, c_ssize_t)
+        user32.CallWindowProcW.restype = c_ssize_t
+        user32.CallWindowProcW.argtypes = (c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                           wintypes.WPARAM, wintypes.LPARAM)
+
+        proto = ctypes.WINFUNCTYPE(c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                   wintypes.WPARAM, wintypes.LPARAM)
+        old_holder = [0]
+
+        def proc(hwnd, msg, wp, lp):
+            if msg == WM_GETOBJECT:
+                return 0  # 拒绝提供无障碍对象
+            return user32.CallWindowProcW(old_holder[0], hwnd, msg, wp, lp)
+
+        cb = proto(proc)
+        hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+        old = user32.GetWindowLongPtrW(hwnd, GWL_WNDPROC)
+        if not old:
+            return False
+        old_holder[0] = old
+        user32.SetWindowLongPtrW(hwnd, GWL_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value)
+        _uia_guarded[hwnd] = (cb, old)
+        return True
+    except Exception:
+        return False  # 平台不支持 / 结构变化：宁可少省电也不能影响功能
 
 
 class FxEngine:

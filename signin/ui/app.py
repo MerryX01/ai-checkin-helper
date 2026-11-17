@@ -84,6 +84,10 @@ class SignInApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.fx.fade_in(self.root, ms=340, rise=self.P(24))
         self._boot_stagger()
+        # 读屏类/UIA 客户端持续轮询可见窗口会吃掉半个核（fx.disable_uia_for 注释有实测），
+        # 默认谢绝；确需读屏在 config.json 设 "ui": {"accessible": true}
+        if not (self.cfg.get("ui") or {}).get("accessible", False):
+            fx.disable_uia_for(self.root)
         self._bring_to_front()
         self._write_launch_mark()
 
