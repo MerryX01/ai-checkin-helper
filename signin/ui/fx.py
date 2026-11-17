@@ -19,7 +19,7 @@ DOT_FRAMES = ("●", "● ●", "● ● ●", "● ●")
 
 
 class FxEngine:
-    TICK_MS = 33  # ≈30fps，人眼顺滑、CPU 占用可忽略
+    TICK_MS = 40  # 25fps：颜色/缓动足够顺滑，比 30fps 省一半空转重绘
 
     def __init__(self, root, clock=None):
         self.root = root
@@ -93,12 +93,32 @@ class FxEngine:
         else:
             widget.configure(**{attr: value})
 
+    @staticmethod
+    def _dead(widget) -> bool:
+        """控件已销毁（去重后写不出去，销毁要主动探测）。"""
+        try:
+            return not widget.winfo_exists()
+        except tk.TclError:
+            return True
+
     # ------------------------------------------------------------ 效果
     def pulse(self, widget, attr: str, c1: str, c2: str,
               period: float = 1.8, pause: float = 0.25, key=None):
-        """呼吸：在 c1/c2 之间平滑往复。"""
+        """呼吸：在 c1/c2 之间平滑往复。
+
+        帧内去重：颜色量化到 1/32 步进，波形慢、多数帧算出的颜色相同，
+        不写控件就没有重绘——这是「不卡」的关键。
+        """
+        last = [None]
+
         def job(t):
-            self._set(widget, attr, theme.mix(c1, c2, theme.wave(t, period, pause)))
+            if self._dead(widget):
+                return False
+            v = theme.wave(t, period, pause)
+            color = theme.mix(c1, c2, round(v * 32) / 32)
+            if color != last[0]:
+                last[0] = color
+                self._set(widget, attr, color)
             return True
         return self.add(job, key)
 
@@ -119,45 +139,72 @@ class FxEngine:
         return self.add(job, key or next(self._keys))
 
     def spinner(self, label, base: str = "", fg: str | None = None, key=None):
-        """旋转字符指示器：⠋⠙⠹… 挂在文案尾部。"""
+        """旋转字符指示器：⠋⠙⠹… 挂在文案尾部（字符变了才写控件）。"""
         if fg is not None:
             label.configure(fg=fg)
         step = 0.09
+        last = [-1]
 
         def job(t):
-            frame = SPINNER_FRAMES[int(t / step) % len(SPINNER_FRAMES)]
-            label.configure(text=f"{base} {frame}")
+            idx = int(t / step) % len(SPINNER_FRAMES)
+            if idx == last[0]:
+                return True
+            last[0] = idx
+            label.configure(text=f"{base} {SPINNER_FRAMES[idx]}")
             return True
         return self.add(job, key or next(self._keys))
 
     def dots(self, label, base: str, fg: str | None = None, key=None):
-        """执行中指示：● → ● ● → ● ● ● 循环。"""
+        """执行中指示：● → ● ● → ● ● ● 循环（字符变了才写控件）。"""
         if fg is not None:
             label.configure(fg=fg)
         step = 0.28
+        last = [-1]
 
         def job(t):
-            frame = DOT_FRAMES[int(t / step) % len(DOT_FRAMES)]
-            label.configure(text=f"{base}{frame}")
+            idx = int(t / step) % len(DOT_FRAMES)
+            if idx == last[0]:
+                return True
+            last[0] = idx
+            label.configure(text=f"{base}{DOT_FRAMES[idx]}")
             return True
         return self.add(job, key or next(self._keys))
 
     def sweep(self, canvas, item, x0: float, x1: float,
               y0: float, y1: float, period: float = 3.4, key=None):
-        """扫光：canvas 矩形 item 在 x0..x1 间单向循环移动。"""
+        """扫光：canvas 矩形 item 在 x0..x1 间单向循环移动。
+
+        位置取整到像素，没跨像素就不动——扫光速度慢时大量帧被跳过。
+        """
+        last = [None]
+
         def job(t):
-            cx = x0 + (x1 - x0) * theme.loop(t, period)
+            u = theme.loop(t, period)
+            cx = int(x0 + (x1 - x0) * u)
+            if cx == last[0]:
+                return True
+            last[0] = cx
             half = max(2.0, (y1 - y0) * 2.5)
             canvas.coords(item, cx - half, y0, cx + half, y1)
             return True
         return self.add(job, key or next(self._keys))
 
-    def fade_in(self, window, ms: int = 280, key=None):
-        """窗口渐显：tk 的 -alpha 在 Windows 上是真透明，可用。"""
+    def fade_in(self, window, ms: int = 320, rise: int = 0, key=None):
+        """窗口渐显（可选同时上滑 rise 像素）——现代软件的进入感。
+
+        alpha 步进放粗（10 档）：每改一次 -alpha Windows 都要整窗重新合成，
+        步子太密反而卡。
+        """
         try:
             window.attributes("-alpha", 0.0)
+            y0 = None
+            if rise:
+                geo = window.geometry()  # "WxH+X+Y"
+                parts = geo.split("+")
+                y0 = int(parts[2])
         except tk.TclError:
             return None  # 平台不支持透明度：直接显示
+        steps = 10
         start = [None]
 
         def job(t):
@@ -166,7 +213,21 @@ class FxEngine:
             k = (t - start[0]) * 1000.0 / max(1, ms)
             if k >= 1.0:
                 window.attributes("-alpha", 1.0)
+                if rise and y0 is not None:
+                    try:
+                        parts = window.geometry().split("+")
+                        window.geometry(f"+{parts[1]}+{y0}")
+                    except tk.TclError:
+                        pass
                 return False
-            window.attributes("-alpha", 0.15 + 0.85 * k)
+            k = k * k * (3 - 2 * k)
+            alpha = 0.1 + 0.9 * k
+            window.attributes("-alpha", round(alpha * steps) / steps)
+            if rise and y0 is not None:
+                try:
+                    parts = window.geometry().split("+")
+                    window.geometry(f"+{parts[1]}+{int(y0 + rise * (1 - k))}")
+                except tk.TclError:
+                    pass
             return True
         return self.add(job, key or next(self._keys))
