@@ -146,8 +146,8 @@ class SignInApp:
     # ------------------------------------------------------------ 布局
     def _build_layout(self) -> None:
         self.root.grid_columnconfigure(0, weight=1)
-        self.root.grid_rowconfigure(2, weight=3)
-        self.root.grid_rowconfigure(5, weight=1, minsize=self.P(96))
+        self.root.grid_rowconfigure(1, weight=3)
+        self.root.grid_rowconfigure(4, weight=1, minsize=self.P(96))
 
         header = tk.Frame(self.root, bg=COLORS["bg"])
         header.grid(row=0, column=0, sticky="ew", padx=self.P(20), pady=(self.P(16), self.P(6)))
@@ -175,11 +175,8 @@ class SignInApp:
         tk.Label(right, text=f"v{VERSION}", font=self.font(8),
                  bg=COLORS["bg"], fg=COLORS["muted"]).pack(anchor="e")
 
-        # 能量条：静态渐变线 + 两道循环扫光（科技感主题的视觉锚点）
-        self._build_energy()
-
         body = tk.Frame(self.root, bg=COLORS["bg"])
-        body.grid(row=2, column=0, sticky="nsew", padx=self.P(20))
+        body.grid(row=1, column=0, sticky="nsew", padx=self.P(20))
         body.grid_columnconfigure(0, weight=0, minsize=self.P(300))
         body.grid_columnconfigure(1, weight=1)
         body.grid_rowconfigure(0, weight=1)
@@ -219,7 +216,7 @@ class SignInApp:
         # ③ 每天自动
         schedule = tk.Frame(self.root, bg=COLORS["card"], highlightthickness=1,
                             highlightbackground=COLORS["border"])
-        schedule.grid(row=3, column=0, sticky="ew", padx=self.P(20), pady=(self.P(12), 0))
+        schedule.grid(row=2, column=0, sticky="ew", padx=self.P(20), pady=(self.P(12), 0))
         tk.Label(schedule, text="③ 每天自动", font=self.font(11, True), bg=COLORS["card"],
                  fg=COLORS["accent"]).pack(side="left", padx=(self.P(14), self.P(10)), pady=self.P(10))
         tk.Entry(schedule, textvariable=self.time_var, font=self.font(10), width=6,
@@ -237,7 +234,7 @@ class SignInApp:
 
         # 操作行
         actions = tk.Frame(self.root, bg=COLORS["bg"])
-        actions.grid(row=4, column=0, sticky="ew", padx=self.P(20), pady=(self.P(10), self.P(6)))
+        actions.grid(row=3, column=0, sticky="ew", padx=self.P(20), pady=(self.P(10), self.P(6)))
         ttk.Checkbutton(actions, text="试运行（只打印将要发出的请求，不真签到）",
                         variable=self.dry_var, style="Bg.TCheckbutton").pack(side="left")
         self._button(actions, "保存配置", self._save_clicked, primary=False).pack(side="left", padx=self.P(12))
@@ -251,7 +248,7 @@ class SignInApp:
 
         # 日志
         log_wrap = tk.Frame(self.root, bg=COLORS["bg"])
-        log_wrap.grid(row=5, column=0, sticky="nsew", padx=self.P(20), pady=(0, self.P(14)))
+        log_wrap.grid(row=4, column=0, sticky="nsew", padx=self.P(20), pady=(0, self.P(14)))
         log_wrap.grid_columnconfigure(0, weight=1)
         log_wrap.grid_rowconfigure(0, weight=1)
         self.log = tk.Text(log_wrap, font=self.font(9), bg=COLORS["inset"], fg=COLORS["text"],
@@ -269,92 +266,6 @@ class SignInApp:
         # flash 最后创建 = 最高优先级：新日志先闪主色再沉回本色
         self.log.tag_configure("flash", foreground=COLORS["text"])
         self.log.configure(state="disabled")
-
-    def _build_energy(self) -> None:
-        self.energy = tk.Canvas(self.root, height=self.P(3), bg=COLORS["bg"],
-                                highlightthickness=0, bd=0)
-        self.energy.grid(row=1, column=0, sticky="ew", padx=self.P(20))
-        self._energy_w = 0
-        self._energy_booted = False
-        self.energy.bind("<Configure>", self._on_energy_resize)
-
-    def _on_energy_resize(self, event) -> None:
-        if event.width < 60 or event.width == self._energy_w:
-            return
-        self._energy_w = event.width
-        try:
-            self.energy.delete("all")
-        except tk.TclError:
-            return
-        h = event.height
-        # 静态渐变线：accent → accent2 压暗，像一条通电的数据总线
-        n = max(2, event.width // 4)
-        for i in range(n):
-            t = i / (n - 1)
-            col = theme.mix(theme.mix(COLORS["accent_dim"], COLORS["accent2"], t),
-                            COLORS["bg"], 0.5)
-            x0 = i * event.width / n
-            x1 = (i + 1) * event.width / n + 0.5
-            self.energy.create_rectangle(x0, 0, x1, h, fill=col, outline="")
-        if self._energy_booted:
-            # 改窗口大小：环境彗尾直接上岗
-            self._start_comet("energy-a", COLORS["accent"], period=9.0, width=event.width, h=h)
-            self._start_comet("energy-b", COLORS["accent2"], period=14.0, width=event.width, h=h)
-        else:
-            # 开机：一颗亮彗星全宽「通电」扫过一次，再交给慢速环境彗尾
-            self._start_comet("energy-boot", "#7FDFFF", period=0, width=event.width, h=h,
-                              duration=1.0)
-            self._energy_booted = True
-
-    def _start_comet(self, key, color, period, width, h, duration=0.0) -> None:
-        """软彗尾扫光：亮头 + 4 段渐弱拖尾。
-
-        旧版单个硬色块速度 ~435px/s，Tk 实际帧率跟不上就一格一格跳；
-        现在速度 ≤ ~200px/s，拖尾把位移糊成一道光，25fps 下也顺滑。
-        """
-        canvas = self.energy
-        seg = max(26.0, width / 28)
-        head_w = seg * 1.8
-        items = []
-        for i in range(5):
-            fill = color if i == 0 else theme.mix(COLORS["bg"], color, 0.32 / i)
-            items.append(canvas.create_rectangle(-10 * (i + 1) * seg, -1,
-                                                 -10 * (i + 1) * seg + seg, h + 1,
-                                                 fill=fill, outline=""))
-        start = [None]
-        last = [None]
-
-        def job(t):
-            if start[0] is None:
-                start[0] = t
-            elapsed = t - start[0]
-            try:
-                if duration:
-                    # 一次性通电：亮头单程滑过，扫完交棒给环境彗尾
-                    k = min(1.0, elapsed / duration)
-                    e = k * k * (3 - 2 * k)
-                    cx = int(-head_w + (width + head_w * 2) * e)
-                    canvas.coords(items[0], cx - head_w / 2, -1, cx + head_w / 2, h + 1)
-                    if k >= 1.0:
-                        self._start_comet("energy-a", COLORS["accent"], period=9.0,
-                                          width=width, h=h)
-                        self._start_comet("energy-b", COLORS["accent2"], period=14.0,
-                                          width=width, h=h)
-                        return False
-                    return True
-                u = theme.loop(elapsed, period)
-                cx = int(-head_w + (width + head_w * 2) * u)
-                if cx == last[0]:  # 没跨像素就不重绘
-                    return True
-                last[0] = cx
-                canvas.coords(items[0], cx - head_w / 2, -1, cx + head_w / 2, h + 1)
-                for i in range(1, 5):
-                    left = cx - head_w / 2 - i * seg * 0.85
-                    canvas.coords(items[i], left, -1, left + seg * 0.85, h + 1)
-            except tk.TclError:
-                return False
-            return True
-        self.fx.add(job, key=key)
 
     def _run_idle_fx(self) -> None:
         """「立即签到」待机呼吸：主色 ↔ 辅色，慢节奏。"""
