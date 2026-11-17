@@ -190,11 +190,17 @@ class QuotaDashboard:
         self._poll()
 
     def _animate_pending(self) -> None:
-        """读取中的行：状态列跟着旋转字符走。"""
+        """读取中的行：状态列跟着旋转字符走（字符变了才重写行值）。"""
+        last = [-1]
+
         def job(t):
             if not self.pending_keys:
                 return False
-            frame = fx.SPINNER_FRAMES[int(t / 0.09) % len(fx.SPINNER_FRAMES)]
+            idx = int(t / 0.09) % len(fx.SPINNER_FRAMES)
+            if idx == last[0]:
+                return True
+            last[0] = idx
+            frame = fx.SPINNER_FRAMES[idx]
             for key in list(self.pending_keys):
                 iid = self.rows.get(key)
                 if not iid:
