@@ -15,7 +15,7 @@ if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
 }
 
 # 同步 VERSION 与 pyproject.toml
-& python -c @"
+& py -3 -c @"
 from pathlib import Path
 import re
 v = "$Version"
@@ -27,13 +27,13 @@ t = p.read_text(encoding='utf-8')
 p.write_text(re.sub(r'version = "[^"]*"', f'version = "{v}"', t, count=1), encoding='utf-8')
 "@
 
-& python -m unittest discover -s tests -t .
+& py -3 -m unittest discover -s tests -t .
 if ($LASTEXITCODE -ne 0) { throw "测试失败，停止发布" }
-& python -m compileall -q signin run.py gui_app.py app_main.py
+& py -3 -m compileall -q signin run.py gui_app.py app_main.py
 if ($LASTEXITCODE -ne 0) { throw "编译失败，停止发布" }
 
 Get-Process -Name "签到助手" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-& python -m PyInstaller --noconfirm --clean --onefile --windowed --name "签到助手" app_main.py
+& py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name "签到助手" app_main.py
 if ($LASTEXITCODE -ne 0) { throw "exe 构建失败" }
 
 git add -A

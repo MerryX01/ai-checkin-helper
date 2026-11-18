@@ -18,6 +18,16 @@ if errorlevel 1 (
 )
 
 echo.
+echo [验证] 跑一次 dry-run 确认 exe 能真正执行...
+"dist\签到助手.exe" run --dry-run --only trae
+if errorlevel 1 (
+    echo.
+    echo [失败] exe 能生成但跑不起来，请查看上面的输出。
+    pause
+    exit /b 1
+)
+
+echo.
 echo [完成] 新 exe 在 dist\签到助手.exe
-echo        双击打开确认界面是否更新。
+echo        已通过 dry-run 冒烟测试；双击打开确认界面是否更新。
 pause
