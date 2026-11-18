@@ -79,7 +79,7 @@ class SignInApp:
 
         self._build_backdrop()
         self._build_layout()
-        self._refresh_history()  # 启动即从磁盘加载执行记录，打开应用即可见
+        self._load_timeline()  # 启动即从磁盘加载执行记录，打开应用即可见
         self._refresh_cards()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.fx.fade_in(self.root, ms=340, rise=self.P(24))
@@ -130,16 +130,6 @@ class SignInApp:
         style.configure("TScrollbar", background=COLORS["border"], troughcolor=COLORS["bg"],
                         arrowcolor=COLORS["muted"], bordercolor=COLORS["bg"])
         style.map("TScrollbar", background=[("active", COLORS["border_hi"])])
-        style.configure("TNotebook", background=COLORS["bg"], borderwidth=0)
-        style.configure("TNotebook.Tab", background=COLORS["card"], foreground=COLORS["muted"],
-                        padding=(self.P(10), self.P(5)), font=self.font(9))
-        style.map("TNotebook.Tab", background=[("selected", COLORS["card_hi"])],
-                  foreground=[("selected", COLORS["accent"])])
-        style.configure("Treeview", background=COLORS["inset"], fieldbackground=COLORS["inset"],
-                        foreground=COLORS["text"], rowheight=self.P(18), borderwidth=0)
-        style.configure("Treeview.Heading", background=COLORS["card"], foreground=COLORS["muted"],
-                        relief="flat", font=self.font(8, True))
-        style.map("Treeview.Heading", background=[("active", COLORS["card_hi"])])
 
     def _bring_to_front(self) -> None:
         """全屏浏览器会盖住新窗口：先置顶，再把焦点抢过来，1.2 秒后取消置顶。"""
@@ -213,72 +203,8 @@ class SignInApp:
                                     fg=COLORS["muted"])
         self.ready_label.pack(side="left", padx=(self.P(12), 0))
 
-        # 执行记录面板：双 Tab（历史执行记录 + 实时日志），启动即从磁盘加载
-        panel = ttk.Notebook(self.root)
-        panel.grid(row=2, column=0, sticky="nsew", padx=self.P(20), pady=(0, self.P(14)))
-        self.record_book = panel
-
-        # Tab 1：执行记录（读 checkin_history.jsonl，打开应用即可见）
-        rec = tk.Frame(panel, bg=COLORS["bg"])
-        rec.grid_columnconfigure(0, weight=1)
-        rec.grid_rowconfigure(1, weight=1)
-        panel.add(rec, text="执行记录")
-
-        bar = tk.Frame(rec, bg=COLORS["bg"])
-        bar.grid(row=0, column=0, sticky="ew", pady=(0, self.P(4)))
-        self.history_days_var = tk.StringVar(value="7")
-        for _label, _val in (("今天", "1"), ("近7天", "7"), ("全部", "all")):
-            tk.Radiobutton(bar, text=_label, value=_val, variable=self.history_days_var,
-                           command=self._refresh_history, bg=COLORS["bg"], fg=COLORS["muted"],
-                           selectcolor=COLORS["card"], activebackground=COLORS["bg"],
-                           activeforeground=COLORS["text"], relief="flat",
-                           font=self.font(8)).pack(side="left")
-        tk.Label(bar, text="  来源", font=self.font(8), bg=COLORS["bg"],
-                 fg=COLORS["muted"]).pack(side="left")
-        self.history_source_var = tk.StringVar(value="all")
-        tk.OptionMenu(bar, self.history_source_var, "全部", "定时", "手动", "历史",
-                      command=lambda _v: self._refresh_history()).pack(side="left")
-        tk.Button(bar, text="刷新", command=self._refresh_history, font=self.font(8),
-                  bg=COLORS["card"], fg=COLORS["text"], relief="flat",
-                  activebackground=COLORS["card_hi"]).pack(side="right")
-
-        cols = ("at", "source", "platform", "status", "credits", "message")
-        self.history_tree = ttk.Treeview(rec, columns=cols, show="headings", height=4)
-        for _key, _text, _w in (("at", "时间", 130), ("source", "来源", 48),
-                                ("platform", "平台", 78), ("status", "状态", 62),
-                                ("credits", "额度", 54), ("message", "说明", 460)):
-            self.history_tree.heading(_key, text=_text, anchor="w")
-            self.history_tree.column(_key, width=self.P(_w), anchor="w",
-                                     stretch=(_key == "message"))
-        self.history_tree.grid(row=1, column=0, sticky="nsew")
-        _rec_scroll = ttk.Scrollbar(rec, orient="vertical", command=self.history_tree.yview)
-        _rec_scroll.grid(row=1, column=1, sticky="ns")
-        self.history_tree.configure(yscrollcommand=_rec_scroll.set)
-        for _tag, _color in (("ok", COLORS["ok"]), ("already", COLORS["accent2"]),
-                             ("warn", COLORS["warn"]), ("err", COLORS["err"]),
-                             ("muted", COLORS["muted"])):
-            self.history_tree.tag_configure(_tag, foreground=_color)
-        self.history_tree.bind("<Double-1>", self._on_history_double)
-
-        # Tab 2：实时日志（保留原 self.log 与 _log/_poll/_QueueLogger 链路）
-        log_tab = tk.Frame(panel, bg=COLORS["bg"])
-        log_tab.grid_columnconfigure(0, weight=1)
-        log_tab.grid_rowconfigure(0, weight=1)
-        panel.add(log_tab, text="实时日志")
-        self.log = tk.Text(log_tab, font=self.font(9), bg=COLORS["inset"], fg=COLORS["text"],
-                           relief="flat", highlightthickness=1, highlightbackground=COLORS["border"],
-                           wrap="word", height=4, padx=self.P(10), pady=self.P(8),
-                           insertbackground=COLORS["accent"])
-        self.log.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(log_tab, orient="vertical", command=self.log.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.log.configure(yscrollcommand=scroll.set)
-        self.log.tag_configure("muted", foreground=COLORS["muted"])
-        self.log.tag_configure("ok", foreground=COLORS["ok"])
-        self.log.tag_configure("err", foreground=COLORS["err"])
-        self.log.tag_configure("title", foreground=COLORS["accent"], font=self.font(9, True))
-        self.log.tag_configure("flash", foreground=COLORS["text"])
-        self.log.configure(state="disabled")
+        # 执行记录：一条连续时间线（旧在上、新在下，打开即可见，自动滚到最新）
+        self._build_timeline()
         self._run_idle_fx()
 
     # ------------------------------------------------------------ 背景画布
@@ -1239,10 +1165,9 @@ class SignInApp:
                 history.append(results, source="manual")
             except Exception as exc:
                 self._log(f"写签到历史失败：{type(exc).__name__}: {exc}", "err")
-        if results:
-            for line in runner.summary(results).splitlines():
-                self._log(line, "muted")
-        else:
+        # 完成后重载时间线：本次记录以统一格式出现在最下面（旧上、新下）
+        self._load_timeline()
+        if not results:
             self._log("没有平台被执行（可能都没勾选，或都缺配置）", "muted")
         self.running = False
         self.fx.cancel("run")
@@ -1274,65 +1199,101 @@ class SignInApp:
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
 
-    # ------------------------------------------------------------ 执行记录
-    def _refresh_history(self) -> None:
-        """从磁盘读签到历史填入「执行记录」表；启动、切换筛选、点刷新时调用。"""
-        if not hasattr(self, "history_tree"):
+    # ------------------------------------------------------------ 执行时间线构建
+    def _build_timeline(self) -> None:
+        """单一连续时间线：历史 + 实时日志都在同一个 Text，不再分 Tab。"""
+        wrap = tk.Frame(self.root, bg=COLORS["bg"])
+        wrap.grid(row=2, column=0, sticky="nsew", padx=self.P(20), pady=(0, self.P(14)))
+        wrap.grid_columnconfigure(0, weight=1)
+        wrap.grid_rowconfigure(1, weight=1)
+
+        # 顶部筛选：轻量文字链接（与「全不选/全选」同款），不用按钮/下拉框
+        bar = tk.Frame(wrap, bg=COLORS["bg"])
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, self.P(3)))
+        tk.Label(bar, text="执行记录", font=self.font(9, True), bg=COLORS["bg"],
+                 fg=COLORS["accent"]).pack(side="left")
+        self.timeline_days = tk.StringVar(value="7")
+        self.timeline_source = tk.StringVar(value="all")
+        self.timeline_links: list = []
+        self._timeline_link(bar, "今天", self.timeline_days, "1", lead="   ")
+        self._timeline_link(bar, "7天", self.timeline_days, "7")
+        self._timeline_link(bar, "全部", self.timeline_days, "all")
+        tk.Label(bar, text="      ", bg=COLORS["bg"]).pack(side="left")
+        tk.Label(bar, text="来源", font=self.font(8), bg=COLORS["bg"],
+                 fg=COLORS["muted"]).pack(side="left")
+        self._timeline_link(bar, "全部", self.timeline_source, "all", lead=" ")
+        self._timeline_link(bar, "定时", self.timeline_source, "scheduled")
+        self._timeline_link(bar, "手动", self.timeline_source, "manual")
+
+        self.log = tk.Text(wrap, font=self.font(9), bg=COLORS["inset"], fg=COLORS["text"],
+                           relief="flat", highlightthickness=1, highlightbackground=COLORS["border"],
+                           wrap="word", height=4, padx=self.P(10), pady=self.P(8),
+                           insertbackground=COLORS["accent"])
+        self.log.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.log.yview)
+        scroll.grid(row=1, column=1, sticky="ns")
+        self.log.configure(yscrollcommand=scroll.set)
+        for _tag, _color in (("muted", COLORS["muted"]), ("ok", COLORS["ok"]),
+                             ("err", COLORS["err"]), ("warn", COLORS["warn"]),
+                             ("title", COLORS["accent"]), ("flash", COLORS["text"])):
+            self.log.tag_configure(_tag, foreground=_color)
+        self.log.configure(state="disabled")
+
+    def _timeline_link(self, parent, text, var, value, lead=" ") -> None:
+        """渲染一个轻量筛选文字链接；点击切换并重载时间线。"""
+        tk.Label(parent, text=lead + "·" if lead else "", bg=COLORS["bg"],
+                 fg=COLORS["muted"], font=self.font(8)).pack(side="left")
+        lab = tk.Label(parent, text=text, font=self.font(8), bg=COLORS["bg"],
+                       fg=COLORS["muted"], cursor="hand2")
+        lab.pack(side="left")
+        lab.bind("<Button-1>", lambda _e, v=var, val=value: (v.set(val), self._load_timeline()))
+        lab.bind("<Enter>", lambda _e, w=lab: w.configure(fg=COLORS["accent"]))
+        lab.bind("<Leave>", lambda _e, w=lab, v=var, val=value: w.configure(
+            fg=COLORS["accent2"] if v.get() == val else COLORS["muted"]))
+        self.timeline_links.append((lab, var, value))
+
+    # ------------------------------------------------------------ 执行时间线
+    def _load_timeline(self) -> None:
+        """从磁盘读历史，按「旧上、新下」铺进时间线，并滚到最新一条。"""
+        if not hasattr(self, "log"):
             return
-        days_text = self.history_days_var.get()
+        days_text = self.timeline_days.get()
         days = None if days_text == "all" else int(days_text)
+        src = self.timeline_source.get()
+        source = None if src == "all" else src
         try:
-            rows = history.load_records(days=days)
+            rows = history.load_records(days=days, source=source)
         except Exception as exc:
             self._log(f"读取执行记录失败：{type(exc).__name__}: {exc}", "err")
             return
-        wanted = {"all": None, "定时": "scheduled", "手动": "manual", "历史": "legacy"}.get(
-            self.history_source_var.get())
-        labels = {s.key: s.label for s in platforms.all_specs()}
-        for item in self.history_tree.get_children():
-            self.history_tree.delete(item)
-        shown = 0
-        for row in rows:
-            if wanted and row["source"] != wanted:
-                continue
-            source_cn = {"manual": "手动", "scheduled": "定时", "legacy": "历史"}.get(
-                row["source"], row["source"])
-            status_cn = STATUS_CN.get(row["status"], row["status"])
-            credits = f"+{row['credits']}" if row["credits"] else "—"
-            msg = row["message"] or ""
-            brief = msg if len(msg) <= 40 else msg[:40] + "…"
-            tag = row["status"] if row["status"] in (
-                "ok", "already", "need_setup", "failed", "skipped") else "muted"
-            self.history_tree.insert("", "end",
-                                     values=(row["at"][5:], source_cn,
-                                             labels.get(row["platform"], row["platform"]),
-                                             status_cn, credits, brief),
-                                     tags=(tag,))
-            shown += 1
-        if not shown:
-            self.history_tree.insert("", "end",
-                                     values=("—", "—", "—", "暂无执行记录", "—",
-                                             "完成一次签到后这里会自动出现记录"),
-                                     tags=("muted",))
 
-    def _on_history_double(self, _event) -> None:
-        """双击一行看完整说明（豆包那条长文案必须能读全）。"""
-        sel = self.history_tree.selection()
-        if not sel:
-            return
-        values = self.history_tree.item(sel[0], "values")
-        if not values:
-            return
-        message = str(values[5] or "")
-        if message.endswith("…"):
-            days_text = self.history_days_var.get()
-            days = None if days_text == "all" else int(days_text)
-            prefix = message[:-1]
-            for item in history.load_records(days=days):
-                if item["at"][5:] == values[0] and item["message"].startswith(prefix):
-                    message = item["message"]
-                    break
-        messagebox.showinfo("执行详情", f"{values[2]} · {values[3]}\n\n{message}")
+        # 刷新筛选链接的高亮态
+        for lab, var, val in self.timeline_links:
+            lab.configure(fg=COLORS["accent2"] if var.get() == val else COLORS["muted"])
+
+        labels = {s.key: s.label for s in platforms.all_specs()}
+        src_cn = {"manual": "手动", "scheduled": "定时", "legacy": "历史"}
+        tag_of = {"ok": "ok", "already": "ok", "need_setup": "warn",
+                  "failed": "err", "skipped": "muted"}
+
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        if not rows:
+            self.log.insert("end", "  暂无执行记录 · 完成一次签到后，记录会自动出现在这里", ("muted",))
+        else:
+            for row in reversed(rows):  # load_records 是倒序（最新在前）→ 反转成旧上、新下
+                who = labels.get(row["platform"], row["platform"])
+                status = STATUS_CN.get(row["status"], row["status"])
+                credits = f"+{row['credits']}" if row["credits"] else "—"
+                when = row["at"][5:16]  # MM-DD HH:MM
+                head = f"[{when}] {src_cn.get(row['source'], row['source'])}  {who}  {status}  {credits}"
+                self.log.insert("end", head + "\n", ("title",))
+                msg = (row["message"] or "").strip()
+                if msg:
+                    self.log.insert("end", "        " + msg + "\n", (tag_of.get(row["status"], "muted"),))
+                self.log.insert("end", "\n")
+        self.log.see("end")  # 自动滚到最新（最下面）
+        self.log.configure(state="disabled")
 
     # ------------------------------------------------------------ 收尾
     def _on_close(self) -> None:
@@ -1396,9 +1357,10 @@ def main(argv=None) -> int:
         ok = len(app.panel_cards) == len(specs) and all(k in app.panel_cards for k in platforms.keys())
         print(f"UI-{'OK' if ok else 'BAD'} panels={len(specs)} cards={len(app.panel_cards)} "
               f"scale={app.scale:.1f} fields={sum(len(s.fields) for s in specs)}")
-        hist_ok = (hasattr(app, "record_book") and app.record_book.index("end") == 2
-                   and hasattr(app, "history_tree") and len(app.history_tree["columns"]) == 6)
-        print(f"HIST-{'OK' if hist_ok else 'BAD'} rows={len(app.history_tree.get_children())}")
+        hist_ok = (hasattr(app, "log") and hasattr(app, "timeline_links")
+                   and app.log.index("end-1c") != "1.0")
+        hist_end = app.log.index("end-1c")
+        print(f"HIST-{'OK' if hist_ok else 'BAD'} end={hist_end}")
         try:
             from .quota import QuotaDashboard
             dash = QuotaDashboard(app, autorun=False)
