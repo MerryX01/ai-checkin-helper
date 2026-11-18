@@ -1,4 +1,6 @@
 ﻿# 每日签到（给 Windows 计划任务用）：自动挑选可用 Python，静默跑 CLI，输出写 logs\checkin_console.log
+# -Platform 指定只跑某一个平台（每个平台有自己的定时任务）
+param([string]$Platform = '')
 $ErrorActionPreference = 'Continue'
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -22,6 +24,9 @@ if (-not $runners) {
 
 $runner = $runners[0]
 $args = @() + $runner.Prefix + @('run.py', 'run')
+if ($Platform -ne '') { $args += @('--only', $Platform) }
+# 标记来源为定时任务，界面「执行记录」据此区分定时 / 手动
+$args += @('--source', 'scheduled')
 $out = & $runner.Exe @args 2>&1 | Out-String
 Add-Content -LiteralPath $LogFile -Encoding UTF8 -Value $out
 

@@ -10,6 +10,7 @@ from . import VERSION, apps, platforms
 from .core import config, http, logging_setup, notify
 from .core.models import LABELS, STATUS_CN, CheckinResult, Status, pad
 from .services import history, runner, quota as quota_service
+from .services import settings as settings_mod
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -85,13 +86,15 @@ def cmd_check(cfg: dict, verbose: bool = False) -> int:
     n = cfg.get("notify") or {}
     print(f"  {pad('通知', 12)} [{'启用' if n.get('enabled') else '未启用'}] "
           f"type={n.get('type')} url={config.redact(n.get('url', '')) or '—'}")
-    task = "未注册"
-    try:
-        from .services import settings as settings_mod
-        task = settings_mod.task_state()
-    except Exception:
-        pass
-    print(f"  {pad('定时任务', 12)} {task}")
+    # 每个平台单独一条定时任务：逐个查状态列出来
+    print(f"  {pad('定时任务', 12)}（每个平台独立）")
+    for spec in platforms.all_specs():
+        try:
+            info = settings_mod.task_info(spec.key)
+            line = info.status_text()
+        except Exception as e:
+            line = f"查询失败：{type(e).__name__}"
+        print(f"    {pad(spec.label, 12)} {line}")
     print("-" * 60)
     print("下一步：python run.py                  # 真正签到")
     print("        python run.py run --dry-run    # 只看会发哪些请求")
@@ -108,7 +111,7 @@ def cmd_run(cfg: dict, args) -> int:
     results = run_all(cfg, only=only, dry_run=args.dry_run, log=log)
     if not args.dry_run and results:
         try:
-            history.append(results)
+            history.append(results, source=getattr(args, "source", "manual"))
         except Exception as exc:
             log.info("写签到历史失败：%s", exc)
     text = summary(results)
@@ -170,50 +173,50 @@ def _task_script() -> Path:
     return ROOT / "scripts" / "install_task.ps1"
 
 
-TASK_NAME = "SignInDailyCheckin"
+TASK_NAME = settings_mod.TASK_NAME
 
 
-def _frozen_exe() -> str:
-    return sys.executable if getattr(sys, "frozen", False) else ""
+def _missing_script(cmd: list[str]) -> str:
+    """命令里引用的 ps1 脚本不存在时返回路径（打包态没有 scripts 目录，返回空串）。"""
+    if cmd[0] != "powershell.exe" or "-File" not in cmd:
+        return ""
+    path = cmd[cmd.index("-File") + 1]
+    return "" if Path(path).exists() else path
 
 
 def cmd_install_task(args) -> int:
-    # 打包成 exe 时没有 scripts 目录：直接让计划任务调用 exe 自己
-    exe = _frozen_exe()
-    if exe:
-        command = f'"{exe}" run --no-notify'
-        cmd = ["schtasks", "/Create", "/SC", "DAILY", "/ST", args.time,
-               "/TN", TASK_NAME, "/TR", command, "/F"]
-        if args.dry_run:
-            print("将执行：", subprocess.list2cmdline(cmd))
-            return 0
-        code = subprocess.call(cmd)
-        print("注册任务：%s 每天 %s 动作：%s" % (TASK_NAME, args.time, command))
-        return code
-    script = _task_script()
-    if not script.exists():
-        print(f"缺少脚本：{script}")
+    # 打包成 exe 时没有 scripts 目录：settings.task_command 会改用 schtasks 直接登记 exe
+    platform = (args.platform or "").strip()
+    if not platform:
+        print("要用 --platform 指定平台，例如：run.py install-task --platform qoder --time 10:10")
         return 2
-    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-           "-Time", args.time]
+    if platform not in platforms.keys():
+        print(f"未知平台：{platform}（可选 {'/'.join(platforms.keys())}）")
+        return 2
+    cmd = settings_mod.task_command(str(ROOT), args.time, platform)
+    missing = _missing_script(cmd)
+    if missing:
+        print(f"缺少脚本：{missing}")
+        return 2
     if args.dry_run:
-        print("将执行：", " ".join(cmd))
+        print("将执行：", subprocess.list2cmdline(cmd))
         return 0
-    print("注册每日定时任务…")
+    print(f"注册定时任务：{settings_mod.task_name(platform)} 每天 {args.time} 只跑 {LABELS.get(platform, platform)}")
     return subprocess.call(cmd)
 
 
 def cmd_uninstall_task(args) -> int:
-    if _frozen_exe():
-        cmd = ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"]
-        if args.dry_run:
-            print("将执行：", subprocess.list2cmdline(cmd))
-            return 0
-        return subprocess.call(cmd)
-    script = _task_script()
-    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Remove"]
+    platform = (args.platform or "").strip()
+    if not platform:
+        print("要用 --platform 指定平台，例如：run.py uninstall-task --platform qoder")
+        return 2
+    cmd = settings_mod.remove_task_command(str(ROOT), platform)
+    missing = _missing_script(cmd)
+    if missing:
+        print(f"缺少脚本：{missing}")
+        return 2
     if args.dry_run:
-        print("将执行：", " ".join(cmd))
+        print("将执行：", subprocess.list2cmdline(cmd))
         return 0
     return subprocess.call(cmd)
 
@@ -242,6 +245,8 @@ def main(argv=None) -> int:
     p_run.add_argument("--only", default="", help="只跑指定平台，如 trae,qoder")
     p_run.add_argument("--dry-run", action="store_true", help="只打印将要发出的请求")
     p_run.add_argument("--no-notify", action="store_true", help="跳过推送")
+    p_run.add_argument("--source", choices=("manual", "scheduled"), default="manual",
+                       help="记录来源：manual=手动，scheduled=定时任务（默认 manual）")
 
     sub.add_parser("check", help="配置体检（不发请求）")
     sub.add_parser("doctor", help="环境 + 配置全面体检")
@@ -254,10 +259,13 @@ def main(argv=None) -> int:
     p_teach = sub.add_parser("teach", help="校准客户端签到按钮坐标")
     p_teach.add_argument("platform", choices=list(platforms.keys()))
 
-    p_task = sub.add_parser("install-task", help="注册 Windows 每日定时任务")
+    p_task = sub.add_parser("install-task", help="给单个平台注册定时任务")
+    p_task.add_argument("--platform", default="", help="平台 key，如 qoder（必填）")
     p_task.add_argument("--time", default="10:10", help="每日执行时间 HH:MM")
     p_task.add_argument("--dry-run", action="store_true")
-    sub.add_parser("uninstall-task", help="删除定时任务")
+    p_uninstall = sub.add_parser("uninstall-task", help="删除某个平台的定时任务")
+    p_uninstall.add_argument("--platform", default="", help="平台 key，如 qoder（必填）")
+    p_uninstall.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "run"

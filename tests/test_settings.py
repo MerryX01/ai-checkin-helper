@@ -177,26 +177,122 @@ class SaveTest(unittest.TestCase):
 
 
 class TaskCommandTest(unittest.TestCase):
-    def test_install_command(self):
-        cmd = settings.task_command(r'C:\repo', '10:10')
+    def test_task_name_is_per_platform(self):
+        self.assertEqual(settings.task_name('qoder'), 'SignInDailyCheckin_qoder')
+        self.assertEqual(settings.task_name('trae'), 'SignInDailyCheckin_trae')
+        self.assertNotEqual(settings.task_name('qoder'), settings.task_name('trae'))
+
+    def test_install_command_has_platform(self):
+        cmd = settings.task_command(r'C:\repo', '10:10', 'qoder')
         self.assertEqual(cmd[0], 'powershell.exe')
         self.assertTrue(any('install_task.ps1' in part for part in cmd))
         self.assertIn('-Time', cmd)
         self.assertIn('10:10', cmd)
+        self.assertIn('-Platform', cmd)
+        self.assertEqual(cmd[cmd.index('-Platform') + 1], 'qoder')
 
-    def test_remove_command(self):
-        cmd = settings.remove_task_command(r'C:\repo')
+    def test_remove_command_has_platform(self):
+        cmd = settings.remove_task_command(r'C:\repo', 'qoder')
         self.assertIn('-Remove', cmd)
+        self.assertEqual(cmd[cmd.index('-Platform') + 1], 'qoder')
+
+    def test_empty_platform_is_rejected(self):
+        with self.assertRaises(ValueError):
+            settings.task_command(r'C:\repo', '10:10', '')
+        with self.assertRaises(ValueError):
+            settings.remove_task_command(r'C:\repo', '')
+        self.assertIn('未指定平台', settings.task_info('').error)
+
+    def test_frozen_uses_schtasks_directly(self):
+        """打包成 exe 后没有 scripts/ 目录，必须用 schtasks 登记 exe 自己，且只跑指定平台。"""
+        with mock.patch.object(settings, "_frozen_exe", return_value=r"C:\dist\签到助手.exe"):
+            cmd = settings.task_command(r'C:\repo', '09:05', 'workbuddy')
+        self.assertEqual(cmd[0], 'schtasks')
+        self.assertIn('/Create', cmd)
+        self.assertEqual(cmd[cmd.index('/TN') + 1], settings.task_name('workbuddy'))
+        self.assertIn('09:05', cmd)
+        action = cmd[cmd.index('/TR') + 1]
+        self.assertIn('签到助手.exe', action)
+        self.assertIn('--only workbuddy', action)
+        self.assertIn('--source scheduled', action)
+        self.assertFalse(any('install_task.ps1' in part for part in cmd))
+
+    def test_frozen_remove_uses_schtasks(self):
+        with mock.patch.object(settings, "_frozen_exe", return_value=r"C:\dist\签到助手.exe"):
+            cmd = settings.remove_task_command(r'C:\repo', 'doubao')
+        self.assertEqual(cmd[0], 'schtasks')
+        self.assertIn('/Delete', cmd)
+        self.assertEqual(cmd[cmd.index('/TN') + 1], settings.task_name('doubao'))
 
     def test_task_state_tolerates_missing_stdout(self):
-        # pythonw 下 subprocess 的 stdout 可能是 None，不能因此崩掉界面
         class _Out:
             returncode = 0
             stdout = None
             stderr = None
 
         with mock.patch('subprocess.run', return_value=_Out()):
-            self.assertEqual(settings.task_state(), '已注册')
+            self.assertEqual(settings.task_state('trae'), '已挂载')
+
+    def test_task_state_not_registered(self):
+        class _Out:
+            returncode = 1
+            stdout = ''
+            stderr = 'ERROR: The system cannot find the file.'
+
+        with mock.patch('subprocess.run', return_value=_Out()):
+            self.assertEqual(settings.task_state('qoder'), '未挂载')
+
+    def test_task_state_query_failure_is_reported(self):
+        with mock.patch('subprocess.run', side_effect=PermissionError('denied')):
+            info = settings.task_info('trae')
+        self.assertFalse(info.registered)
+        self.assertTrue(info.error)
+        self.assertIn('查询失败', settings.task_state('trae'))
+
+    def test_query_uses_per_platform_name(self):
+        with mock.patch('subprocess.run', return_value=mock.Mock(returncode=1, stdout='', stderr='')) as run:
+            settings.task_info('qoder')
+        query_cmd = run.call_args[0][0]
+        self.assertIn(settings.task_name('qoder'), query_cmd)
+
+    def test_parse_english_output(self):
+        text = ("TaskName:      \\SignInDailyCheckin_trae\n"
+                "Next Run Time: 2026/11/18 10:10:00\n"
+                "Status:        Ready\n"
+                "Last Run Time: 2026/11/17 10:10:00\n"
+                "Last Result:   0\n")
+        info = settings._parse_schtasks(text)
+        self.assertTrue(info.registered)
+        self.assertEqual(info.next_run, '2026/11/18 10:10:00')
+        self.assertEqual(info.last_run, '2026/11/17 10:10:00')
+        self.assertEqual(info.last_result, '0')
+        self.assertEqual(info.time_text, '10:10')
+        self.assertTrue(info.last_succeeded)
+
+    def test_parse_chinese_output(self):
+        text = ("任务名:         \\SignInDailyCheckin_qoder\n"
+                "下次运行时间:   2026/11/18 09:05:00\n"
+                "状态:           准备就绪\n"
+                "上次运行时间:   2026/11/17 09:05:00\n"
+                "上次结果:       0\n")
+        info = settings._parse_schtasks(text)
+        self.assertTrue(info.registered)
+        self.assertEqual(info.next_run, '2026/11/18 09:05:00')
+        self.assertEqual(info.time_text, '09:05')
+        self.assertTrue(info.last_succeeded)
+
+    def test_last_result_nonzero_is_not_success(self):
+        info = settings._parse_schtasks("Last Result:   1\n")
+        self.assertFalse(info.last_succeeded)
+
+    def test_schedule_roundtrip(self):
+        cfg = {'trae': {'enabled': True, 'schedule': {'enabled': False, 'time': '10:10'}}}
+        self.assertEqual(settings.schedule_of(cfg, 'trae')['time'], '10:10')
+        out = settings.set_schedule(cfg, 'trae', True, '09:05')
+        self.assertEqual(out['trae']['schedule'], {'enabled': True, 'time': '09:05'})
+        # 原对象不被改动
+        self.assertFalse(cfg['trae']['schedule']['enabled'])
+        self.assertEqual(settings.schedule_of(out, 'qoder')['enabled'], False)
 
 
 if __name__ == '__main__':

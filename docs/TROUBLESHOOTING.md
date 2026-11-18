@@ -52,13 +52,28 @@
 
 ## 定时任务没跑
 
+每个平台有自己的定时任务，卡片上的定时行直接显示该平台的状态，不用先查命令行：
+
+- **○ 当前未设置定时任务**（灰）：这个平台没挂任务。点它打开设置窗口，
+  打开平台开关后填时间并点「设置定时任务」。
+- **⏰ 每天 10:10 自动签到**（绿）：已登记。点开能看到下次运行时间，可改时间或取消。
+- **⚠ 定时任务状态未确认**（红）：读不到系统任务状态（多半是权限），点开覆盖登记即可。
+
+注意：**没打开平台开关的话，定时行点开会提示先启用**——这是刻意的，
+避免出现"一个平台都没选，却挂了个空任务"。
+
+命令行自查（任务名带平台 key）：
+
 ```bat
-schtasks /Query /TN SignInDailyCheckin /FO LIST
+schtasks /Query /TN SignInDailyCheckin_qoder /FO LIST /V
+python run.py check
 ```
 
-- `未注册`：界面点「注册定时任务」，或 `python run.py install-task --time 10:10`。
+- 未注册：点卡片定时行设置，或 `python run.py install-task --platform qoder --time 10:10`。
 - 已注册但没执行：看 `logs\checkin_console.log` 有没有新的时间戳；没有就是任务没被触发（电脑睡眠/注销）。
-- 想删掉：界面点「移除」，或 `python run.py uninstall-task`。
+- 任务建了但那个平台没签到：检查 `config.json` 里该平台 `enabled` 是否为 true——
+  任务动作只带 `--only <平台>`，平台被取消勾选时不会签到。
+- 想删掉：点卡片定时行里的「取消定时任务」，或 `python run.py uninstall-task --platform qoder`。
 
 ## 配置坏了
 

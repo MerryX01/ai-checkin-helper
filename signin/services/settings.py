@@ -129,6 +129,28 @@ def login_urls() -> dict[str, str]:
 LOGIN_URLS = login_urls()
 
 
+# ------------------------------------------------------------------ 每平台定时设置
+def schedule_of(cfg: dict, platform: str) -> dict:
+    """读某平台的定时设置；缺失时返回默认值副本（不改动 cfg）。"""
+    raw = ((cfg or {}).get(platform) or {}).get("schedule") or {}
+    out = dict(config.SCHEDULE_DEFAULTS)
+    out["enabled"] = bool(raw.get("enabled"))
+    time_text = str(raw.get("time") or "").strip()
+    out["time"] = time_text if validate_time(time_text) else config.DEFAULT_TIME
+    return out
+
+
+def set_schedule(cfg: dict, platform: str, enabled: bool, time_text: str) -> dict:
+    """写某平台的定时设置（只改这一项，返回新配置，不改原对象）。"""
+    out = copy.deepcopy(cfg or {})
+    section = out.setdefault(platform, {})
+    section["schedule"] = {
+        "enabled": bool(enabled),
+        "time": (time_text or "").strip() if validate_time(time_text) else config.DEFAULT_TIME,
+    }
+    return out
+
+
 # ------------------------------------------------------------------ 读写
 def save_config(path: str, cfg: dict) -> str:
     """写 config.json（丢掉内部键 _path），返回写入路径。"""
@@ -144,33 +166,142 @@ def save_config(path: str, cfg: dict) -> str:
 
 
 # ------------------------------------------------------------------ 定时任务
-def task_command(root: str, time_text: str) -> list[str]:
+TASK_NAME = "SignInDailyCheckin"
+# 每个平台单独一条 Windows 计划任务：SignInDailyCheckin_<平台 key>。
+# 这样每个 agent 能设自己的时间，互不干扰；没有勾选的平台根本不会建任务。
+TASK_PREFIX = TASK_NAME + "_"
+
+
+def task_name(platform: str) -> str:
+    """平台对应的计划任务名。"""
+    return TASK_PREFIX + str(platform).strip()
+
+
+def _frozen_exe() -> str:
+    """打包成 exe 时 exe 自己就是入口；源码运行返回空串。"""
+    import sys
+    return sys.executable if getattr(sys, "frozen", False) else ""
+
+
+def task_command(root: str, time_text: str, platform: str) -> list[str]:
+    """构造「给某个平台注册/更新每日定时任务」的命令。
+
+    打包成 exe 后没有 scripts 目录，必须直接用 schtasks 登记 exe 自己，
+    否则界面点「设置」必然失败（脚本不存在）。
+    """
+    if not str(platform).strip():
+        raise ValueError("定时任务必须指定平台")
+    name = task_name(platform)
+    exe = _frozen_exe()
+    if exe:
+        # 每条任务只跑这一个平台：--only <key>；--no-notify 避免无人值守时推送
+        # --source scheduled：界面「执行记录」据此把这次执行标成定时任务
+        action = f'"{exe}" run --only {platform} --no-notify --source scheduled'
+        return ["schtasks", "/Create", "/SC", "DAILY", "/ST", (time_text or "").strip(),
+                "/TN", name, "/TR", action, "/F"]
     script = str(Path(root) / "scripts" / "install_task.ps1")
     return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", script, "-Time", (time_text or "").strip()]
+            "-File", script, "-Time", (time_text or "").strip(), "-Platform", platform]
 
 
-def remove_task_command(root: str) -> list[str]:
+def remove_task_command(root: str, platform: str) -> list[str]:
+    """构造「删除某个平台的每日定时任务」的命令。"""
+    if not str(platform).strip():
+        raise ValueError("取消定时任务必须指定平台")
+    name = task_name(platform)
+    exe = _frozen_exe()
+    if exe:
+        return ["schtasks", "/Delete", "/TN", name, "/F"]
     script = str(Path(root) / "scripts" / "install_task.ps1")
     return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", script, "-Remove"]
+            "-File", script, "-Remove", "-Platform", platform]
 
 
-def task_state() -> str:
-    """返回计划任务状态的简短描述（Windows 用 schtasks 查询）。"""
+class TaskInfo:
+    """计划任务的状态快照（界面据此渲染「已挂载 / 未挂载」徽章）。"""
+
+    def __init__(self, registered: bool = False, next_run: str = "", last_run: str = "",
+                 last_result: str = "", time_text: str = "", error: str = ""):
+        self.registered = registered
+        self.next_run = next_run          # 下次运行时间（原文）
+        self.last_run = last_run          # 上次运行时间
+        self.last_result = last_result    # 上次结果码（0 = 成功）
+        self.time_text = time_text        # 任务登记的执行时刻 HH:MM
+        self.error = error                # 查询失败时的原因
+        self.action = ""                  # 任务动作（要运行什么）
+        self.status = ""                  # 任务状态（准备就绪 / 运行中）
+
+    @property
+    def ok(self) -> bool:
+        """任务存在且登记成功。"""
+        return self.registered and not self.error
+
+    @property
+    def last_succeeded(self) -> bool:
+        return self.registered and str(self.last_result).strip() in ("0", "0x0")
+
+    def status_text(self) -> str:
+        """给界面用的一句话状态。"""
+        if self.error:
+            return f"查询失败：{self.error}"
+        if not self.registered:
+            return "未挂载"
+        if self.next_run:
+            return f"已挂载 · 下次 {self.next_run}"
+        return "已挂载"
+
+
+def _parse_schtasks(text: str) -> TaskInfo:
+    """从 schtasks /FO LIST /V 的输出里抽出状态字段（兼容中英文系统）。"""
+    info = TaskInfo(registered=True)
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key = key.strip()
+        value = value.strip()
+        if key in ("Next Run Time", "下次运行时间"):
+            info.next_run = value
+        elif key in ("Last Run Time", "上次运行时间"):
+            info.last_run = value
+        elif key in ("Last Result", "上次结果"):
+            info.last_result = value
+        elif key in ("Task To Run", "要运行的任务"):
+            info.action = value
+        elif key in ("Status", "状态"):
+            info.status = value
+    # 登记的执行时刻：下次运行时间自带 HH:MM（"2026/11/18 10:10:00"），直接取出来，
+    # 不去解析「开始时间」那种中英文格式不一致的字段。
+    m = re.search(r"(\d{1,2}):(\d{2})", info.next_run)
+    if m:
+        info.time_text = f"{int(m.group(1)):02d}:{m.group(2)}"
+    return info
+
+
+def task_info(platform: str) -> TaskInfo:
+    """查询某个平台的计划任务状态；任何异常都转成 TaskInfo(error=...)，不让界面崩。"""
     import subprocess
+    if not str(platform).strip():
+        return TaskInfo(error="未指定平台")
     try:
         # schtasks 输出控制台 OEM 编码（中文系统是 GBK）；UTF-8 环境下硬解会炸读取线程，
         # 用 mbcs + replace 双保险：解码错也不抛。
-        out = subprocess.run(["schtasks", "/Query", "/TN", "SignInDailyCheckin", "/FO", "LIST"],
+        out = subprocess.run(["schtasks", "/Query", "/TN", task_name(platform), "/FO", "LIST", "/V"],
                              capture_output=True, encoding="mbcs", errors="replace", timeout=10)
     except Exception as e:
-        return f"查询失败：{type(e).__name__}"
+        return TaskInfo(error=f"{type(e).__name__}: {e}")
     # pythonw 下没有控制台，stdout/stderr 可能是 None，不能直接 splitlines
     text = "".join(part for part in (out.stdout, out.stderr) if part)
     if out.returncode != 0:
-        return "未注册"
-    for line in text.splitlines():
-        if "Next Run Time" in line or "下次运行时间" in line:
-            return line.split(":", 1)[-1].strip()
-    return "已注册"
+        return TaskInfo(registered=False)
+    return _parse_schtasks(text)
+
+
+def task_state(platform: str) -> str:
+    """返回某平台计划任务状态的简短描述（Windows 用 schtasks 查询）。"""
+    return task_info(platform).status_text()
+
+
+def all_task_states(platforms: list[str]) -> dict[str, TaskInfo]:
+    """批量查多个平台的任务状态（每个平台一次 schtasks，失败各自隔离）。"""
+    return {p: task_info(p) for p in platforms}

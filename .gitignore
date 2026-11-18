@@ -10,6 +10,7 @@ logs/
 __pycache__/
 *.pyc
 .trae/
+.workbuddy/
 .env
 .env.*
 *.key
@@ -27,6 +28,13 @@ venv/
 env/
 *.egg-info/
 .eggs/
+
+# 本地草稿 Markdown（仅根目录散落的临时笔记；README.md / CHANGELOG.md / docs/ 正式文档仍跟踪）
+/draft-*.md
+/*-draft.md
+/notes.md
+/备忘*.md
+/草稿*.md
 
 # 编辑器 / 测试缓存
 .pytest_cache/

@@ -22,6 +22,9 @@ else:
 NOTIFY_DEFAULTS = {"enabled": False, "type": "wecom", "url": ""}
 RUNTIME_DEFAULTS = {"timeout": 20, "retries": 3, "backoff": 1.0, "log_dir": "logs"}
 UI_DEFAULTS = {"time": DEFAULT_TIME}
+# 每个平台自己的定时任务设置（不是全局一个任务）：
+#   enabled = 是否已给这个平台挂了 Windows 计划任务；time = 登记的每天执行时刻
+SCHEDULE_DEFAULTS = {"enabled": False, "time": DEFAULT_TIME}
 
 
 def _platform_defaults() -> dict:
@@ -32,6 +35,8 @@ def _platform_defaults() -> dict:
             section[fld.key] = copy.deepcopy(fld.default)
         for key, value in spec.defaults.items():
             section.setdefault(key, copy.deepcopy(value))
+        # 定时设置对所有平台通用，注册表里不用每个都写一遍
+        section.setdefault("schedule", copy.deepcopy(SCHEDULE_DEFAULTS))
         out[spec.key] = section
     return out
 
