@@ -47,6 +47,54 @@ def _unprotect(data: bytes) -> bytes:
     return out
 
 
+def protect(data: bytes) -> bytes:
+    """DPAPI 加密（当前用户级），用于把多账号凭证快照安全落盘。
+
+    与 _unprotect 对称：加密后的数据只有本机当前 Windows 用户能解开，
+    跨机器/换用户解不开是预期行为。凭证存 `accounts/vault.json` 前先过这里。
+    """
+    if os.name != "nt":
+        raise RuntimeError("DPAPI 只在 Windows 上可用")
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    blob_in = DATA_BLOB(len(data), ctypes.cast(ctypes.c_char_p(data), ctypes.POINTER(ctypes.c_char)))
+    blob_out = DATA_BLOB()
+    if not crypt32.CryptProtectData(ctypes.byref(blob_in), None, None, None, None, 0,
+                                    ctypes.byref(blob_out)):
+        raise RuntimeError(f"DPAPI 加密失败（错误码 {ctypes.get_last_error()}）")
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        kernel32.LocalFree(blob_out.pbData)
+
+
+def app_dirs(names, extra_dirs=()) -> list[Path]:
+    """枚举应用数据目录：默认目录 + 额外目录（去重、过滤不存在的）。
+
+    多账号快照方案里，各平台的 list_accounts 用它拿到所有可读数据目录；
+    extra_dirs 来自配置，允许指向用户为"多开登录"新建的目录。
+    """
+    out: list[Path] = []
+    seen: set[str] = set()
+
+    def add(candidate):
+        if candidate is None:
+            return
+        try:
+            path = Path(os.path.expandvars(os.path.expanduser(str(candidate)))).resolve()
+        except (OSError, ValueError):
+            return
+        key = str(path).lower()
+        if key not in seen and path.is_dir():
+            seen.add(key)
+            out.append(path)
+
+    add(app_dir(names))
+    for item in (extra_dirs or ()):
+        add(item)
+    return out
+
+
 def app_dir(names) -> Path | None:
     """在 %APPDATA% / %LOCALAPPDATA% 下按名字（不区分大小写）找应用目录。"""
     if isinstance(names, str):

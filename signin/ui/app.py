@@ -9,14 +9,16 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import tkinter as tk
 import webbrowser
+from datetime import date
 from tkinter import filedialog, messagebox, ttk
 
 from .. import VERSION, apps, gui as gui_mod, platforms
 from ..core import config
-from ..core.models import STATUS_CN, Status
+from ..core.models import STATUS_CN, LoginState, Status
 from ..services import history, runner, settings
 from . import fx, theme
 
@@ -40,7 +42,8 @@ def _enable_dpi_awareness() -> None:
 
 
 class SignInApp:
-    def __init__(self):
+    def __init__(self, selftest: bool = False):
+        self._selftest = bool(selftest)
         self.root = tk.Tk()
         self.root.title(TITLE_PREFIX + " · " + " / ".join(spec.label for spec in platforms.all_specs()))
         self.root.configure(bg=COLORS["bg"])
@@ -55,7 +58,12 @@ class SignInApp:
         self.form = settings.form_from_config(self.cfg)
         self.vars: dict[str, dict] = {}
         self.panel_cards: dict[str, dict] = {}
-        self.results: dict[str, object] = {}
+        # 当天真实结果（含定时任务写的历史）：打开界面进度就是真的，不等手动跑一次
+        self.results: dict[str, object] = history.today_results()
+        self._results_day = date.today()
+        self._last_sync = 0.0
+        self._last_recheck = 0.0
+        self._recheck_busy = False
         self.login_cache: dict[str, object] = {}
         self.show_advanced = False
         self._pulsed_card = None
@@ -63,6 +71,7 @@ class SignInApp:
         self.current = platforms.all_specs()[0].key if platforms.all_specs() else ""
         self.running = False
         self.quota_window = None
+        self.accounts_window = None
         self.time_var = tk.StringVar(value=(self.cfg.get("ui") or {}).get("time", settings.DEFAULT_TIME))
         self.status_var = tk.StringVar(value="")
         self.task_infos: dict = {}
@@ -81,6 +90,7 @@ class SignInApp:
         self._build_layout()
         self._load_timeline()  # 启动即从磁盘加载执行记录，打开应用即可见
         self._refresh_cards()
+        self.root.bind("<FocusIn>", self._sync_today_results)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.fx.fade_in(self.root, ms=340, rise=self.P(24))
         self._boot_stagger()
@@ -92,8 +102,10 @@ class SignInApp:
         # 默认谢绝；确需读屏在 config.json 设 "ui": {"accessible": true}
         if not (self.cfg.get("ui") or {}).get("accessible", False):
             fx.disable_uia_for(self.root)
-        self._bring_to_front()
-        self._write_launch_mark()
+        # 自检只是在后台校验布局，不置顶、不抢焦点、不写「窗口已打开」日志
+        if not self._selftest:
+            self._bring_to_front()
+            self._write_launch_mark()
 
     # ------------------------------------------------------------ 基础
     def P(self, value) -> int:
@@ -197,6 +209,7 @@ class SignInApp:
         actions.grid(row=1, column=0, sticky="ew", padx=self.P(20), pady=(self.P(10), self.P(4)))
         self.run_button = self._button(actions, "全部签到", self._run_clicked, primary=True)
         self.run_button.pack(side="left")
+        self._button(actions, "账号管理", self._open_accounts, primary=False).pack(side="left", padx=(self.P(8), 0))
         self._button(actions, "额度看板", self._open_quota, primary=False).pack(side="left", padx=(self.P(8), 0))
         self._button(actions, "使用教程", self._open_help, primary=False).pack(side="left", padx=(self.P(8), 0))
         self.ready_label = tk.Label(actions, text="", font=self.font(9), bg=COLORS["bg"],
@@ -496,6 +509,48 @@ class SignInApp:
         self._refresh_cards()
 
     # ------------------------------------------------------------ 卡片交互
+    def _sync_today_results(self, event=None) -> None:
+        """回到窗口时重拉当天真实结果：定时任务/异步到账不能停留在打开界面那一刻。"""
+        if event is not None and event.widget is not self.root:
+            return
+        if self.running:
+            return
+        now = time.monotonic()
+        if now - self._last_recheck > 60.0 and not self._recheck_busy:
+            self._recheck_busy = True
+            self._last_recheck = now
+            threading.Thread(target=self._recheck_worker,
+                             args=(self.cfg,), daemon=True).start()
+        if now - self._last_sync < 5.0:
+            return
+        self._last_sync = now
+        if date.today() != self._results_day:
+            self.results.clear()  # 跨天后昨天的「签到成功」不能继续当今天的状态
+            self._results_day = date.today()
+        changed = False
+        for key, record in history.today_results().items():
+            current = self.results.get(key)
+            if current is None or (current.status, current.message, current.credits) != (
+                    record.status, record.message, record.credits):
+                self.results[key] = record
+                changed = True
+        if changed:
+            self._refresh_cards()
+            self._load_timeline()
+
+    def _recheck_worker(self, cfg: dict) -> None:
+        """后台复查异步受理的签到；只读任务面板，不触发领取。"""
+        try:
+            client = runner.build_client(cfg)
+            for spec in platforms.all_specs():
+                fn = getattr(spec, "recheck", None)
+                if callable(fn):
+                    fn(client)
+        except Exception as exc:
+            self.queue.put(("log", f"延迟复查异常：{type(exc).__name__}: {exc}", "err"))
+        finally:
+            self.queue.put(("recheck", None))
+
     def _refresh_cards(self) -> None:
         for spec in platforms.all_specs():
             entry = self.panel_cards[spec.key]
@@ -543,15 +598,24 @@ class SignInApp:
             fg=COLORS["err"] if enabled and not ready else COLORS["muted"])
 
     def _card_detail(self, key: str) -> str:
-        """卡片第三行：账号数 / 连续天数（真实数据源：登录态 + 签到结果）。"""
+        """卡片第三行：账号数 / 连续天数。
+
+        多账号平台直接读配置里的账号数（已添加的账号），不再只看当前客户端登录态——
+        这样主界面就能一眼看到"N 个账号"，而不用进二级设置窗口。
+        """
         spec = platforms.get(key)
-        state = self._login_state_for(key)
         parts = []
-        if getattr(state, "ok", False):
-            parts.append(f"账号 {getattr(state, 'account', '') or '已登录'}")
-            extra = (getattr(state, "data", None) or {})
-            if "accounts" in extra:
-                parts[0] = f"{extra['accounts']} 个账号 · 全部已签"
+        if spec.batch_mode in ("runner", "native"):
+            raw = ((self.cfg.get(key) or {}).get("accounts") or [])
+            count = len(raw) if isinstance(raw, list) else 0
+            if count:
+                parts.append(f"{count} 个账号")
+            else:
+                parts.append("未添加账号")
+        else:
+            state = self._login_state_for(key)
+            if getattr(state, "ok", False):
+                parts.append(f"账号 {getattr(state, 'account', '') or '已登录'}")
         result = self.results.get(key)
         if result is not None and result.is_ok:
             d = result.detail or {}
@@ -667,6 +731,9 @@ class SignInApp:
 
         if spec.login_state is not None or spec.login_hint:
             self._build_login_box(spec)
+
+        if spec.batch_mode == "runner" and callable(spec.capture_credential):
+            self._build_accounts_box(spec)
 
         fields = tk.Frame(self.detail, bg=COLORS["card"])
         fields.pack(fill="x", padx=self.P(20), pady=(self.P(14), 0))
@@ -806,6 +873,115 @@ class SignInApp:
             toggle.bind("<Enter>", lambda _e: toggle.configure(fg=COLORS["accent2"]))
             toggle.bind("<Leave>", lambda _e: toggle.configure(fg=COLORS["accent"]))
 
+    # ---------------------------------------------------------- 多账号管理
+    def _build_accounts_box(self, spec) -> None:
+        """批量账号区：列出快照账号、勾选参与、抓取新账号、删除。"""
+        from ..core import accounts as account_store
+        box = tk.Frame(self.detail, bg=COLORS["bg_soft"], highlightthickness=1,
+                       highlightbackground=COLORS["border"])
+        box.pack(fill="x", padx=self.P(20), pady=(self.P(10), 0))
+
+        head = tk.Frame(box, bg=COLORS["bg_soft"])
+        head.pack(fill="x", padx=self.P(12), pady=(self.P(8), 0))
+        tk.Label(head, text="批量账号", font=self.font(9, True), bg=COLORS["bg_soft"],
+                 fg=COLORS["text"], anchor="w").pack(side="left")
+        tk.Label(head, text="（先抓取验证，再切换下一个账号）", font=self.font(8),
+                 bg=COLORS["bg_soft"], fg=COLORS["muted"], anchor="w").pack(side="left",
+                                                                       padx=(self.P(6), 0))
+        self._button(head, "抓取当前账号", lambda k=spec.key: self._capture_account(k),
+                     primary=True).pack(side="right")
+
+        items = settings.platform_accounts(self.cfg, spec.key)
+        if not items:
+            tk.Label(box, text="还没有账号。登录一个账号后点「抓取当前账号」，再切换下一个继续。",
+                     font=self.font(8), bg=COLORS["bg_soft"], fg=COLORS["muted"], anchor="w",
+                     justify="left", wraplength=self.P(560)).pack(
+                fill="x", padx=self.P(12), pady=(self.P(4), self.P(10)))
+            return
+
+        for item in items:
+            row = tk.Frame(box, bg=COLORS["bg_soft"])
+            row.pack(fill="x", padx=self.P(12), pady=(self.P(4), 0))
+            aid = str(item.get("id") or "")
+            enabled = bool(item.get("enabled", True))
+            mark = tk.Label(row, text="☑" if enabled else "☐", font=self.font(11),
+                            bg=COLORS["bg_soft"],
+                            fg=COLORS["accent"] if enabled else COLORS["muted"], cursor="hand2")
+            mark.pack(side="left")
+            label = str(item.get("label") or aid)
+            has = bool(account_store.load_credential(spec.key, aid))
+            state_txt = ("凭证已存" if has else "无快照") + (
+                f" · {item.get('fetched_at')}" if item.get("fetched_at") else "")
+            tk.Label(row, text=f"{label}  ", font=self.font(9), bg=COLORS["bg_soft"],
+                     fg=COLORS["text"], anchor="w").pack(side="left")
+            tk.Label(row, text=state_txt, font=self.font(8), bg=COLORS["bg_soft"],
+                     fg=COLORS["ok"] if has else COLORS["warn"], anchor="w").pack(side="left")
+            self._button(row, "删除", lambda k=spec.key, a=aid: self._remove_account(k, a),
+                         primary=False).pack(side="right")
+            toggle = lambda e, k=spec.key, a=aid, m=mark: self._toggle_account(k, a, m)
+            mark.bind("<Button-1>", toggle)
+            row.bind("<Button-1>", toggle)
+
+    def _toggle_account(self, key: str, account_id: str, mark) -> None:
+        items = settings.platform_accounts(self.cfg, key)
+        for item in items:
+            if str(item.get("id")) == account_id:
+                item["enabled"] = not bool(item.get("enabled", True))
+                mark.configure(text="☑" if item["enabled"] else "☐",
+                               fg=COLORS["accent"] if item["enabled"] else COLORS["muted"])
+                break
+        settings.save_config(self.path, settings.set_platform_accounts(self.cfg, key, items))
+        self.cfg = config.load(self.path)
+
+    def _capture_account(self, key: str) -> None:
+        """抓当前登录凭证存快照（登录后调用；只读验证由 verify 在签到时做）。"""
+        from ..core import accounts as account_store
+        spec = platforms.get(key)
+        if self._selftest:
+            return
+        try:
+            state = spec.capture_credential()
+        except Exception as e:
+            messagebox.showerror("抓取失败", f"{type(e).__name__}: {e}")
+            return
+        if not isinstance(state, LoginState) or not state.ok or not state.data:
+            messagebox.showwarning("没读到登录凭证",
+                                   (state.message if isinstance(state, LoginState) else "抓取失败")
+                                   + "\n请先在对应客户端登录一个账号，再点抓取。")
+            return
+        cred = dict(state.data)
+        seed = str(cred.get("account_id") or cred.get("uid") or "") or str(cred.get("token") or "")
+        aid = account_store.new_id(key, seed=seed)
+        label_fn = getattr(spec, "account_label", None)
+        label = label_fn(cred) if callable(label_fn) else (state.account or aid)
+        account_store.save_credential(key, aid, cred)
+        items = settings.platform_accounts(self.cfg, key)
+        if not any(str(it.get("id")) == aid for it in items):
+            items.append(account_store.to_config(account_store.AccountRef(
+                id=aid, label=label, source="client",
+                fetched_at=time.strftime("%Y-%m-%d %H:%M:%S"))))
+        settings.save_config(self.path, settings.set_platform_accounts(self.cfg, key, items))
+        self.cfg = config.load(self.path)
+        self.login_cache.clear()
+        self._render_detail()
+        self._log(f"已抓取账号「{label}」到 {spec.label}，可切换下一个账号继续", "ok")
+        if spec.add_account_hint:
+            messagebox.showinfo("继续添加", spec.add_account_hint)
+
+    def _remove_account(self, key: str, account_id: str) -> None:
+        from ..core import accounts as account_store
+        if self._selftest:
+            return
+        if not messagebox.askyesno("删除账号", f"移除账号快照 {account_id}？（不会动客户端数据）"):
+            return
+        items = [it for it in settings.platform_accounts(self.cfg, key)
+                 if str(it.get("id")) != account_id]
+        account_store.delete_credential(key, account_id)
+        settings.save_config(self.path, settings.set_platform_accounts(self.cfg, key, items))
+        self.cfg = config.load(self.path)
+        self._render_detail()
+        self._log("已移除账号快照", "muted")
+
     def _toggle_bool(self, var, mark) -> None:
         var.set(not bool(var.get()))
         mark.configure(text="☑" if var.get() else "☐",
@@ -922,6 +1098,14 @@ class SignInApp:
             os.startfile(str(config.ROOT))  # noqa: S606 - Windows 打开资源管理器
         except Exception as e:
             self._log(f"打不开文件夹：{e}", "err")
+
+    def _open_accounts(self) -> None:
+        """打开账号管理窗口（集中展示所有平台账号）；重复点击只把已有窗口提到前面。"""
+        from .accounts_view import AccountsManager
+        if getattr(self, "accounts_window", None) is not None and self.accounts_window.alive:
+            self.accounts_window.win.lift()
+            return
+        self.accounts_window = AccountsManager(self)
 
     def _open_quota(self) -> None:
         """打开只读的额度看板；重复点击只把已有窗口提到前面。"""
@@ -1125,6 +1309,15 @@ class SignInApp:
     def _run_worker(self, cfg: dict, dry_run: bool, only: list[str] | None = None) -> None:
         try:
             client = runner.build_client(cfg)
+            if not dry_run:
+                for spec in platforms.all_specs():
+                    fn = getattr(spec, "recheck", None)
+                    if not callable(fn) or (only and spec.key not in only):
+                        continue
+                    try:
+                        fn(client)
+                    except Exception as exc:
+                        self.queue.put(("log", f"{spec.label} 延迟复查异常：{exc}", "err"))
             results = runner.run_all(
                 cfg, client=client, dry_run=dry_run, only=only,
                 log=_QueueLogger(self.queue),
@@ -1154,6 +1347,10 @@ class SignInApp:
                     self._apply_teach(*item[1])
                 elif kind == "task_states":
                     self._apply_task_states(item[1])
+                elif kind == "recheck":
+                    self._recheck_busy = False
+                    self._last_sync = 0.0
+                    self._sync_today_results()
         except queue.Empty:
             pass
         # 常驻轮询：定时任务状态查询发生在签到之外，不能只在 running 时才消费队列
@@ -1224,6 +1421,7 @@ class SignInApp:
         self._timeline_link(bar, "全部", self.timeline_source, "all", lead=" ")
         self._timeline_link(bar, "定时", self.timeline_source, "scheduled")
         self._timeline_link(bar, "手动", self.timeline_source, "manual")
+        self._timeline_link(bar, "复查", self.timeline_source, "recheck")
 
         self.log = tk.Text(wrap, font=self.font(9), bg=COLORS["inset"], fg=COLORS["text"],
                            relief="flat", highlightthickness=1, highlightbackground=COLORS["border"],
@@ -1272,7 +1470,7 @@ class SignInApp:
             lab.configure(fg=COLORS["accent2"] if var.get() == val else COLORS["muted"])
 
         labels = {s.key: s.label for s in platforms.all_specs()}
-        src_cn = {"manual": "手动", "scheduled": "定时", "legacy": "历史"}
+        src_cn = {"manual": "手动", "scheduled": "定时", "recheck": "复查", "legacy": "历史"}
         tag_of = {"ok": "ok", "already": "ok", "need_setup": "warn",
                   "failed": "err", "skipped": "muted"}
 
@@ -1337,7 +1535,7 @@ def main(argv=None) -> int:
 
     _enable_dpi_awareness()
     try:
-        app = SignInApp()
+        app = SignInApp(selftest=selftest)
     except Exception as e:  # 无可用显示 / Tcl 初始化失败
         msg = str(e)
         log_path = _write_error_log(e)
@@ -1351,6 +1549,7 @@ def main(argv=None) -> int:
         return 2
 
     if selftest:
+        app.root.withdraw()  # 后台校验：窗口不显示，绝不打扰正在工作的人
         app.root.update_idletasks()
         app.root.update()
         specs = platforms.all_specs()
@@ -1364,6 +1563,7 @@ def main(argv=None) -> int:
         try:
             from .quota import QuotaDashboard
             dash = QuotaDashboard(app, autorun=False)
+            dash.win.withdraw()
             app.root.update_idletasks()
             dash_ok = len(dash.rows) == len(specs)
             print(f"DASH-{'OK' if dash_ok else 'BAD'} rows={len(dash.rows)}")

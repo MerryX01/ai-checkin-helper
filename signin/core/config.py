@@ -37,6 +37,8 @@ def _platform_defaults() -> dict:
             section.setdefault(key, copy.deepcopy(value))
         # 定时设置对所有平台通用，注册表里不用每个都写一遍
         section.setdefault("schedule", copy.deepcopy(SCHEDULE_DEFAULTS))
+        # 多账号：没声明的平台（如豆包自带 accounts 默认）不受影响
+        section.setdefault("accounts", [])
         out[spec.key] = section
     return out
 

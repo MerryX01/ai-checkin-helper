@@ -9,7 +9,7 @@ from signin.services import settings
 class RegistryTest(unittest.TestCase):
     def test_keys_order_and_uniqueness(self):
         keys = platforms.keys()
-        self.assertEqual(keys, ('trae', 'qoder', 'workbuddy', 'doubao'))
+        self.assertEqual(keys, ('trae', 'qoder', 'workbuddy', 'doubao', 'minimax'))
         self.assertEqual(len(keys), len(set(keys)))
 
     def test_every_spec_is_complete(self):

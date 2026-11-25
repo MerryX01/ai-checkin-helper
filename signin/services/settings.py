@@ -47,6 +47,9 @@ def apply_form(existing: dict, form: dict) -> dict:
     for spec in platforms.all_specs():
         out.setdefault(spec.key, {})
         section = out[spec.key]
+        # 多账号 accounts / 定时 schedule 是表单之外的段，回写时必须原样保留
+        preserved = {k: copy.deepcopy(section[k]) for k in ("accounts", "schedule", "gui_click")
+                     if k in section}
         section["enabled"] = bool((form.get("enabled") or {}).get(spec.key))
         src = form.get(spec.key) or {}
         for fld in spec.fields:
@@ -64,6 +67,22 @@ def apply_form(existing: dict, form: dict) -> dict:
                 if fld.key.endswith("_url"):
                     text = text.rstrip("/")
                 section[fld.key] = text
+        for key, value in preserved.items():
+            section[key] = value
+    return out
+
+
+# ------------------------------------------------------------------ 多账号
+def platform_accounts(cfg: dict, platform: str) -> list[dict]:
+    """读某平台已保存的账号元数据列表（不含凭证）。"""
+    raw = ((cfg or {}).get(platform) or {}).get("accounts") or []
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def set_platform_accounts(cfg: dict, platform: str, items: list[dict]) -> dict:
+    """写某平台的账号元数据列表（只改这一项，返回新配置，不改原对象）。"""
+    out = copy.deepcopy(cfg or {})
+    out.setdefault(platform, {})["accounts"] = list(items or [])
     return out
 
 

@@ -171,6 +171,8 @@ class CheckinResult:
     message: str = ""
     credits: int | None = None
     detail: dict = field(default_factory=dict)
+    account: str = ""            # 多账号：账号 id（单账号为空，兼容旧调用）
+    account_label: str = ""      # 多账号：账号展示名
 
     @property
     def label(self) -> str:
@@ -187,10 +189,14 @@ class CheckinResult:
         return (pad(self.label, 12) + pad(status, 6) + pad(credits, 8) + msg).rstrip()
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "platform": self.platform,
             "status": self.status.value,
             "message": self.message,
             "credits": self.credits,
             "detail": self.detail,
         }
+        if self.account:
+            out["account"] = self.account
+            out["account_label"] = self.account_label
+        return out

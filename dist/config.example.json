@@ -6,6 +6,7 @@
     "base_url": "https://api.trae.cn",
     "gui_fallback": false,
     "gui_click": null,
+    "accounts": [],
     "schedule": {
       "enabled": false,
       "time": "10:10"
@@ -14,6 +15,7 @@
   "qoder": {
     "enabled": false,
     "base_url": "https://gateway.qoder.com.cn",
+    "accounts": [],
     "schedule": {
       "enabled": false,
       "time": "10:10"
@@ -22,6 +24,7 @@
   "workbuddy": {
     "enabled": false,
     "base_url": "https://www.codebuddy.cn",
+    "accounts": [],
     "schedule": {
       "enabled": false,
       "time": "10:10"
@@ -31,6 +34,17 @@
     "enabled": true,
     "app_path": "",
     "profile": "",
+    "accounts": ["Profile 3", "Default"],
+    "schedule": {
+      "enabled": false,
+      "time": "10:10"
+    }
+  },
+  "minimax": {
+    "enabled": false,
+    "token": "",
+    "base_url": "",
+    "timezone": "Asia/Shanghai",
     "schedule": {
       "enabled": false,
       "time": "10:10"

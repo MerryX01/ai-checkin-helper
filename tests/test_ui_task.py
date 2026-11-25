@@ -1,4 +1,4 @@
-"""界面：4 列平台卡片网格 + 每个平台独立的定时任务状态展示。"""
+"""界面：每行 4 列的平台卡片网格 + 每个平台独立的定时任务状态展示。"""
 import time
 import unittest
 
@@ -38,9 +38,9 @@ class TaskGridTest(unittest.TestCase):
         specs = platforms.all_specs()
         self.assertEqual(len(self.app.panel_cards), len(specs))
         cols = [self.app.panel_cards[s.key]["card"].grid_info().get("column") for s in specs]
-        self.assertEqual(cols, [0, 1, 2, 3][: len(specs)])
+        self.assertEqual(cols, [i % 4 for i in range(len(specs))])
         rows = [self.app.panel_cards[s.key]["card"].grid_info().get("row") for s in specs]
-        self.assertEqual(rows[0], 0)
+        self.assertEqual(rows, [i // 4 for i in range(len(specs))])
 
     def test_card_has_schedule_widget(self):
         for key in platforms.keys():

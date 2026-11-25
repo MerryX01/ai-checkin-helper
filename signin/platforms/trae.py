@@ -194,6 +194,44 @@ def login_state() -> LoginState:
     })
 
 
+# ---------------------------------------------------------------- 多账号（凭证快照）
+def capture_credential() -> LoginState:
+    """抓当前登录凭证存快照（trae 桌面/CLI 最优的一份）。"""
+    state = login_state()
+    if not state.ok:
+        return state
+    # 补一份 JWT 里的账号标识，供去重/展示用
+    token = str(state.data.get("token") or "")
+    sub = _jwt_claim(token) if token else ""
+    data = dict(state.data)
+    if sub:
+        data.setdefault("account_id", sub)
+    return LoginState(True, account=state.account or _mask(sub), message=state.message, data=data)
+
+
+def _mask(value: str) -> str:
+    return f"…{value[-4:]}" if value and len(value) > 4 else (value or "")
+
+
+def verify_credential(client, cred: dict) -> bool:
+    """只读验证凭证可用（查签到状态，不触发领取）。"""
+    token = str(cred.get("token") or "").strip()
+    if not token:
+        return False
+    try:
+        base = str(cred.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        resp = client.post(base + TRAE_STATUS_PATH, headers=_headers(token, str(cred.get("device_id") or "")),
+                           json_body={"req_source": 1})
+        return bool(resp.status not in (401, 403) and isinstance(resp.json, dict))
+    except Exception:
+        return False
+
+
+def account_label(cred: dict) -> str:
+    sub = str(cred.get("account_id") or "")
+    return _mask(sub) or str(cred.get("source") or "Trae 账号")
+
+
 def _headers(token: str, device_id: str) -> dict:
     headers = {
         "Authorization": f"Cloud-IDE-JWT {token}",
@@ -389,6 +427,11 @@ SPEC = register(PlatformSpec(
                  "拿到 Cloud-IDE-JWT 和真实设备号，每天直接调用签到接口。"
                  "不需要填令牌；读不到才考虑高级项。"),
     enabled_default=False,
+    batch_mode="runner",
+    capture_credential=capture_credential,
+    verify_credential=verify_credential,
+    account_label=account_label,
+    add_account_hint="先在客户端登录账号A→点抓取凭证→切换到账号B→再抓取，逐个加入",
     login_url="https://www.trae.cn/",
     actions=("login",),
     login_state=login_state,

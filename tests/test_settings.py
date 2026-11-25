@@ -245,9 +245,10 @@ class TaskCommandTest(unittest.TestCase):
     def test_task_state_query_failure_is_reported(self):
         with mock.patch('subprocess.run', side_effect=PermissionError('denied')):
             info = settings.task_info('trae')
+            state = settings.task_state('trae')
         self.assertFalse(info.registered)
         self.assertTrue(info.error)
-        self.assertIn('查询失败', settings.task_state('trae'))
+        self.assertIn('查询失败', state)
 
     def test_query_uses_per_platform_name(self):
         with mock.patch('subprocess.run', return_value=mock.Mock(returncode=1, stdout='', stderr='')) as run:

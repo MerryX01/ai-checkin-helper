@@ -39,6 +39,35 @@ class HistoryTest(unittest.TestCase):
         self.assertIn("x", got)
         self.assertEqual(got["x"].credits, 1)
 
+    def test_native_batch_detail_survives_roundtrip(self):
+        """豆包 native：聚合结果的 detail.accounts 要落盘并能读回（账号管理显示每人状态）。"""
+        r = CheckinResult(
+            "doubao", Status.ALREADY, "秋心：已签 ｜ merryx：已签",
+            credits=400,
+            detail={"batch": True, "accounts": {
+                "秋心": {"status": "already", "message": "秋心：今日已签 200"},
+                "merryx": {"status": "already", "message": "merryx：今日已签 200"},
+            }},
+        )
+        history.append([r], when=datetime(2026, 11, 23, 9, 0), path=self.path)
+        got = history.today_results(path=self.path, today=date(2026, 11, 23))
+        accounts = got["doubao"].detail.get("accounts") or {}
+        self.assertEqual(set(accounts), {"秋心", "merryx"})
+        self.assertEqual(accounts["秋心"]["status"], "already")
+
+    def test_runner_account_rows_keep_account_field(self):
+        """runner：多条账号结果各自落盘 account 字段。"""
+        rows = [
+            CheckinResult("trae", Status.OK, "A", credits=100, account="a1", account_label="A号"),
+            CheckinResult("trae", Status.FAILED, "B", account="a2", account_label="B号"),
+        ]
+        history.append(rows, when=datetime(2026, 11, 23, 9, 0), path=self.path)
+        got = history.today_results(path=self.path, today=date(2026, 11, 23))
+        self.assertEqual(got["trae"].status, Status.FAILED)  # 聚合：任一失败即失败（对齐豆包）
+        accounts = got["trae"].detail.get("accounts") or {}
+        self.assertIn("A号", accounts)
+        self.assertIn("B号", accounts)
+
     def test_write_keeps_one_line_per_result(self):
         history.append([
             CheckinResult("qoder", Status.OK, "q", credits=100),

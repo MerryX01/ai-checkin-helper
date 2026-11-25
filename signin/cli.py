@@ -4,11 +4,13 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import VERSION, apps, platforms
+from .core import accounts as account_store
 from .core import config, http, logging_setup, notify
-from .core.models import LABELS, STATUS_CN, CheckinResult, Status, pad
+from .core.models import LABELS, STATUS_CN, CheckinResult, LoginState, Status, pad
 from .services import history, runner, quota as quota_service
 from .services import settings as settings_mod
 
@@ -108,7 +110,20 @@ def cmd_run(cfg: dict, args) -> int:
     only = [s.strip() for s in (args.only or "").split(",") if s.strip()] or None
     log.info("开始签到（dry_run=%s，only=%s）", args.dry_run, only or "全部")
 
-    results = run_all(cfg, only=only, dry_run=args.dry_run, log=log)
+    client = build_client(cfg)
+    if not args.dry_run:
+        for spec in platforms.all_specs():
+            fn = getattr(spec, "recheck", None)
+            if not callable(fn) or (only and spec.key not in only):
+                continue
+            try:
+                found = fn(client) or []
+                for item in found:
+                    log.info("延迟复查：%s", item.line())
+            except Exception as exc:
+                log.info("延迟复查失败（%s）：%s", spec.label, exc)
+
+    results = run_all(cfg, client=client, only=only, dry_run=args.dry_run, log=log)
     if not args.dry_run and results:
         try:
             history.append(results, source=getattr(args, "source", "manual"))
@@ -144,6 +159,93 @@ def cmd_quota(cfg: dict, args) -> int:
             for key, value in snap.details:
                 print(f"  {pad(key, 12)} {value}")
     return 1 if any(s.status == Status.FAILED for s in snapshots) else 0
+
+
+def cmd_recheck(cfg: dict, args) -> int:
+    """复查「已受理未到账」的签到：只读任务面板，到账就补写历史。"""
+    logging_setup.setup((cfg.get("runtime") or {}).get("log_dir", "logs"))
+    only = [s.strip() for s in (args.only or "").split(",") if s.strip()] or None
+    client = build_client(cfg)
+    results: list = []
+    for spec in platforms.all_specs():
+        fn = getattr(spec, "recheck", None)
+        if not callable(fn) or (only and spec.key not in only):
+            continue
+        try:
+            results.extend(fn(client) or [])
+        except Exception as exc:
+            print(f"{spec.label} 复查失败：{type(exc).__name__}: {exc}")
+    print(runner.summary(results) if results else "没有待确认的异步领取")
+    return 0
+
+
+# ------------------------------------------------------------------ 多账号管理
+def cmd_accounts(cfg: dict, args) -> int:
+    """管理某平台的批量账号：列出 / 抓取当前凭证 / 删除。"""
+    platform = (args.platform or "").strip()
+    if platform not in platforms.keys():
+        print(f"未知平台：{platform}（可选 {'/'.join(platforms.keys())}）")
+        return 2
+    spec = platforms.get(platform)
+    path = cfg.get("_path") or os.path.join(str(ROOT), config.CONFIG_NAME)
+    action = getattr(args, "account_action", "") or "list"
+
+    if action == "list":
+        items = settings_mod.platform_accounts(cfg, platform)
+        if not items:
+            print(f"{spec.label} 还没有添加账号。用 `accounts --platform {platform} --add` 抓取当前登录凭证。")
+            return 0
+        print(f"{spec.label} 的账号（{len(items)} 个）：")
+        print("-" * 60)
+        for item in items:
+            mark = "✔" if item.get("enabled", True) else "✘"
+            label = item.get("label") or item.get("id", "")
+            saved = item.get("fetched_at") or "—"
+            has = "已存" if account_store.load_credential(platform, item.get("id", "")) else "无快照"
+            print(f"  {mark} {pad(str(label), 20)} {pad(has, 8)} 抓取于 {saved}")
+            print(f"      id={item.get('id')}")
+        return 0
+
+    if action == "add":
+        if not callable(spec.capture_credential):
+            print(f"{spec.label} 暂不支持快照多账号（只能用单账号或手动配置）。")
+            return 2
+        state = spec.capture_credential()
+        if not isinstance(state, LoginState) or not state.ok or not state.data:
+            msg = state.message if isinstance(state, LoginState) else "抓取失败"
+            print(f"抓取凭证失败：{msg}")
+            print("请先在对应客户端登录一个账号，再执行本命令。")
+            return 1
+        cred = dict(state.data)
+        sub = str(cred.get("account_id") or cred.get("uid") or "")
+        aid = account_store.new_id(platform, seed=sub or str(cred.get("token") or ""))
+        label_fn = getattr(spec, "account_label", None)
+        label = label_fn(cred) if callable(label_fn) else (state.account or aid)
+        account_store.save_credential(platform, aid, cred)
+        items = settings_mod.platform_accounts(cfg, platform)
+        if not any(it.get("id") == aid for it in items):
+            items.append(account_store.to_config(
+                account_store.AccountRef(id=aid, label=label, source="client",
+                                         fetched_at=time.strftime("%Y-%m-%d %H:%M:%S"))))
+        settings_mod.save_config(path, settings_mod.set_platform_accounts(cfg, platform, items))
+        print(f"已添加账号「{label}」(id={aid}) 到 {spec.label}，可继续登录下一个账号再抓取。")
+        print("注意：请先抓取并验证当前账号，再切换/退出登录，避免凭证被吊销。")
+        return 0
+
+    if action == "remove":
+        aid = (getattr(args, "account_id", "") or "").strip()
+        if not aid:
+            print("要用 --account-id 指定要删除的账号 id（见 accounts --platform X 列表）。")
+            return 2
+        items = [it for it in settings_mod.platform_accounts(cfg, platform)
+                 if str(it.get("id")) != aid]
+        account_store.delete_credential(platform, aid)
+        settings_mod.save_config(path, settings_mod.set_platform_accounts(cfg, platform, items))
+        print(f"已从 {spec.label} 移除账号 {aid}（数据目录/文件未动）。")
+        return 0
+
+    print(f"未知操作：{action}")
+    return 2
 
 
 # ------------------------------------------------------------------ 校准点击坐标
@@ -255,6 +357,15 @@ def main(argv=None) -> int:
     p_quota = sub.add_parser("quota", help="查看每个平台的额度与用量")
     p_quota.add_argument("--only", default="", help="只看指定平台，如 trae,qoder")
     p_quota.add_argument("--details", action="store_true", help="同时打印额度构成/记录明细")
+    p_recheck = sub.add_parser("recheck", help="复查异步受理的签到是否到账")
+    p_recheck.add_argument("--only", default="", help="只复查指定平台，如 doubao")
+    p_accounts = sub.add_parser("accounts", help="管理某平台的批量账号")
+    p_accounts.add_argument("--platform", default="", help="平台 key，如 trae（必填）")
+    p_accounts.add_argument("--add", dest="account_action", action="store_const",
+                            const="add", help="抓取当前登录凭证，添加一个账号")
+    p_accounts.add_argument("--remove", dest="account_action", action="store_const",
+                            const="remove", help="删除账号（配合 --account-id）")
+    p_accounts.add_argument("--account-id", default="", help="要删除的账号 id")
 
     p_teach = sub.add_parser("teach", help="校准客户端签到按钮坐标")
     p_teach.add_argument("platform", choices=list(platforms.keys()))
@@ -281,6 +392,11 @@ def main(argv=None) -> int:
 
     if cmd == "quota":
         return cmd_quota(cfg, args)
+
+    if cmd == "recheck":
+        return cmd_recheck(cfg, args)
+    if cmd == "accounts":
+        return cmd_accounts(cfg, args)
 
     if cmd == "check":
         path = cfg.get("_path") or ""

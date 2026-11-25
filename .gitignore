@@ -4,6 +4,8 @@ cookie.txt
 cookies.txt
 *.cookie
 logs/
+accounts/
+backups/
 *.log
 *.log.*
 *.jsonl

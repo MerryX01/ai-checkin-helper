@@ -3,6 +3,9 @@
 真实活动接口在 gateway.qoder.com.cn，且必须带 Cosy-ClientType 头，否则会返回空活动列表
 （这就是之前把"接口空壳"误判成"今日已签"的原因）。
 """
+import re
+import time
+
 from ..core import secrets
 from ..core.models import CheckinResult, LoginState, QuotaSnapshot, Status, fmt_epoch, fmt_number
 from .base import FieldSpec, PlatformSpec
@@ -46,6 +49,31 @@ def login_state() -> LoginState:
     })
 
 
+# ---------------------------------------------------------------- 多账号（凭证快照）
+def capture_credential() -> LoginState:
+    """抓当前登录凭证存快照。"""
+    return login_state()
+
+
+def verify_credential(client, cred: dict) -> bool:
+    """只读验证凭证可用（查活动列表，不触发领取）。"""
+    token = str(cred.get("token") or "").strip()
+    if not token:
+        return False
+    try:
+        base = str(cred.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        resp = client.get(base + CAMPAIGNS_PATH, headers=_headers(token))
+        return bool(resp.status not in (401, 403) and isinstance(resp.json, (dict, list)))
+    except Exception:
+        return False
+
+
+def account_label(cred: dict) -> str:
+    # login_state 的 account 是昵称，已存进快照 note 之外；这里用 token 尾号兜底
+    token = str(cred.get("token") or "")
+    return f"…{token[-4:]}" if token else "Qoder 账号"
+
+
 def _campaigns(payload) -> list[dict]:
     if not isinstance(payload, dict):
         return []
@@ -83,12 +111,20 @@ def _find_claimable(payload) -> tuple[str, int | None] | None:
 
 
 def _claimed_amount(payload) -> int | None:
-    """今天这条 100 Credits 活动是否已经领过；返回积分。"""
+    """今天这条 100 Credits 活动是否已经领过；返回积分。
+
+    campaignKey 带日期（act-YYYYMMDD-xxx）；领过的活动会在列表里留 30 天，
+    不按日期过滤会把昨天的 CLAIMED 误报成「今日已领」。
+    """
+    today = time.strftime("%Y%m%d")
     for campaign in _campaigns(payload):
         if str(campaign.get("claimStatus") or "").upper() != "CLAIMED":
             continue
         action = str(campaign.get("actionType") or "").upper()
         if action and action != "CLAIM_BENEFIT":
+            continue
+        match = re.search(r"(\d{8})", str(campaign.get("campaignKey") or ""))
+        if match and match.group(1) != today:
             continue
         amount = _amount(campaign)
         if amount:
@@ -223,6 +259,11 @@ SPEC = register(PlatformSpec(
     description=("只要在 Qoder 客户端登录过一次，脚本就能从本机登录记录里自动读出令牌，"
                  "不需要你复制任何东西。每天 10:00（UTC+8）后放出当天资格，自动任务建议设在 10:10 之后。"),
     enabled_default=False,
+    batch_mode="runner",
+    capture_credential=capture_credential,
+    verify_credential=verify_credential,
+    account_label=account_label,
+    add_account_hint="先在客户端登录账号A→抓取凭证→切到账号B→再抓取，逐个加入",
     login_url="https://qoder.cn/",
     actions=("login",),
     login_state=login_state,

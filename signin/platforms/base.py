@@ -50,11 +50,25 @@ class PlatformSpec:
     login_state: Callable | None = None            # () -> LoginState，自动读本机登录态
     login_hint: str = ""        # 「登录一次」要用户去哪儿登录
     quota: Callable | None = None                  # (client, section) -> QuotaSnapshot，额度看板
+    recheck: Callable | None = None                # (client) -> list[CheckinResult]，异步受理后的延迟复查
+    # ---- 多账号（批量）协议：全部可选，默认单账号，老平台零改动 ----
+    batch_mode: str = "single"                     # single | runner | native
+    capture_credential: Callable | None = None     # () -> LoginState：抓当前登录凭证存快照
+    verify_credential: Callable | None = None      # (client, cred:dict) -> bool：只读验证凭证可用
+    account_label: Callable | None = None          # (cred:dict) -> str：从凭证取账号展示名
+    add_account_hint: str = ""                     # 添加账号向导的话术
 
     def __post_init__(self):
+        if self.batch_mode not in ("single", "runner", "native"):
+            raise ValueError(f"未知批量模式：{self.batch_mode}（可选 single/runner/native）")
         for action in self.actions:
             if action not in ACTION_KINDS:
                 raise ValueError(f"未知面板动作：{action}（可选 {'/'.join(ACTION_KINDS)}）")
+
+    @property
+    def is_batch(self) -> bool:
+        """是否由 runner 按账号展开（native 平台自己内部批量，不算）。"""
+        return self.batch_mode == "runner" and callable(self.capture_credential)
 
     def detect_login(self) -> LoginState:
         """安全地调一次登录态探测：任何异常都转成「未登录 + 原因」。"""
