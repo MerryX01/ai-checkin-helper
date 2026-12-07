@@ -2,7 +2,7 @@
 
 新增平台时在这一行后面加一个模块名即可（详见 docs/ADDING_A_PLATFORM.md）。
 """
-from . import trae, qoder, workbuddy, doubao  # noqa: F401  （导入触发注册）
+from . import trae, qoder, workbuddy, doubao, minimax  # noqa: F401  （导入触发注册）
 from .base import FieldSpec, PlatformSpec
 from .registry import all_specs, get, keys, register
 

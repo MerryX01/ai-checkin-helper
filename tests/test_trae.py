@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from signin.core.aesgcm import _encrypt_block, _expand_key
+from signin.core.models import LoginState
 from signin.platforms import trae
 
 
@@ -76,6 +77,39 @@ class PickTest(unittest.TestCase):
             state = trae.login_state()
         self.assertTrue(state.ok)
         self.assertIn("8282", state.account)
+
+
+def _jwt_for(account: str, salt: str = "") -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"data": {"id": account}}).encode()).decode().rstrip("=")
+    return f"h{salt}.{payload}.s"
+
+
+class LiveTokenTest(unittest.TestCase):
+    """快照令牌没过期也可能被撤销：同账号优先用客户端实时令牌。"""
+
+    def test_same_account_prefers_live_token(self):
+        old, live = _jwt_for("42", "-old"), _jwt_for("42", "-live")
+        state = LoginState(True, data={"token": live, "device_id": "dev-live"})
+        with mock.patch.object(trae, "login_state", return_value=state):
+            token, device = trae.prefer_live_token(old, "dev-old")
+        self.assertEqual(token, live)
+        self.assertEqual(device, "dev-old")
+
+    def test_different_account_keeps_snapshot(self):
+        other, live = _jwt_for("7"), _jwt_for("42")
+        state = LoginState(True, data={"token": live, "device_id": "dev-live"})
+        with mock.patch.object(trae, "login_state", return_value=state):
+            token, device = trae.prefer_live_token(other, "dev-old")
+        self.assertEqual(token, other)
+        self.assertEqual(device, "dev-old")
+
+    def test_auth_fail_code_is_need_setup(self):
+        from tests.support import make_client
+        client, _ = make_client([("ok", 200, b'{"code": 4014, "message": "not able to authenticate"}')])
+        with mock.patch.object(trae, "prefer_live_token", side_effect=lambda t, d: (t, d)):
+            result = trae.run(client, {"token": "a.b.c", "device_id": "dev"})
+        self.assertEqual(result.status, trae.Status.NEED_SETUP)
+        self.assertIn("4014", result.message)
 
 
 if __name__ == '__main__':

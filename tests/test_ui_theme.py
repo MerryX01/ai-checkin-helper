@@ -1,4 +1,4 @@
-"""科技感主题色板与插值工具。"""
+"""牛皮纸主题色板与插值工具。"""
 import unittest
 
 from signin.ui import theme

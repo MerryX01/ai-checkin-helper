@@ -26,6 +26,9 @@ TRAE_STATUS_PATH = "/trae/api/v2/ug/checkin_credits/status"
 TRAE_CLAIM_PATH = "/trae/api/v2/ug/checkin_credits/claim"
 TRAE_USAGE_PATH = "/trae/api/v2/pay/ide_user_ent_usage"
 TRAE_BAD_DEVICE_CODES = (9004, 9074)
+# 令牌被平台判定不可用（过期/被顶掉/撤销）。这是登录态问题，不是脚本问题：
+# 归为「需配置」，提示重新登录，而不是算作失败。
+TRAE_AUTH_FAIL_CODES = (1001, 4014)
 DEFAULT_BASE_URL = "https://api.trae.cn"
 
 AUTH_KEY = "iCubeAuthInfo://icube.cloudide"
@@ -194,6 +197,44 @@ def login_state() -> LoginState:
     })
 
 
+# ---------------------------------------------------------------- 多账号（凭证快照）
+def capture_credential() -> LoginState:
+    """抓当前登录凭证存快照（trae 桌面/CLI 最优的一份）。"""
+    state = login_state()
+    if not state.ok:
+        return state
+    # 补一份 JWT 里的账号标识，供去重/展示用
+    token = str(state.data.get("token") or "")
+    sub = _jwt_claim(token) if token else ""
+    data = dict(state.data)
+    if sub:
+        data.setdefault("account_id", sub)
+    return LoginState(True, account=state.account or _mask(sub), message=state.message, data=data)
+
+
+def _mask(value: str) -> str:
+    return f"…{value[-4:]}" if value and len(value) > 4 else (value or "")
+
+
+def verify_credential(client, cred: dict) -> bool:
+    """只读验证凭证可用（查签到状态，不触发领取）。"""
+    token = str(cred.get("token") or "").strip()
+    if not token:
+        return False
+    try:
+        base = str(cred.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        resp = client.post(base + TRAE_STATUS_PATH, headers=_headers(token, str(cred.get("device_id") or "")),
+                           json_body={"req_source": 1})
+        return bool(resp.status not in (401, 403) and isinstance(resp.json, dict))
+    except Exception:
+        return False
+
+
+def account_label(cred: dict) -> str:
+    sub = str(cred.get("account_id") or "")
+    return _mask(sub) or str(cred.get("source") or "Trae 账号")
+
+
 def _headers(token: str, device_id: str) -> dict:
     headers = {
         "Authorization": f"Cloud-IDE-JWT {token}",
@@ -215,10 +256,37 @@ def _headers(token: str, device_id: str) -> dict:
     return headers
 
 
+def prefer_live_token(token: str, device_id: str) -> tuple[str, str]:
+    """同一个账号时，客户端里的实时令牌一定比历史快照新。
+
+    快照令牌即使没过期，也可能已经被平台撤销（返回 4014），继续用就会天天失败。
+    这里只在「JWT 账号标识一致」时才替换，多账号场景不会串号。
+    """
+    token = (token or "").strip()
+    device_id = (device_id or "").strip()
+    state = login_state()
+    if not state.ok:
+        return token, device_id
+    live_token = str(state.data.get("token") or "").strip()
+    live_device = str(state.data.get("device_id") or "").strip()
+    if not live_token:
+        return token, device_id
+    if not token:
+        return live_token, device_id or live_device
+    if live_token == token:
+        return token, device_id or live_device
+    live_id = _jwt_claim(live_token)
+    if live_id and live_id == _jwt_claim(token):
+        return live_token, device_id or live_device
+    return token, device_id
+
+
 def run(client, section: dict, dry_run: bool = False, clicker=None) -> CheckinResult:
     token = (section.get("token") or "").strip()
     device_id = (section.get("device_id") or "").strip()
-    if not token:
+    if token:
+        token, device_id = prefer_live_token(token, device_id)
+    else:
         state = login_state()
         if state.ok:
             token = str(state.data.get("token") or "")
@@ -267,6 +335,10 @@ def run(client, section: dict, dry_run: bool = False, clicker=None) -> CheckinRe
     if checked_in:
         return _result(Status.ALREADY, "今日已签到，跳过", credits, {"raw": body})
     code = body.get("code")
+    if code in TRAE_AUTH_FAIL_CODES:
+        return _result(Status.NEED_SETUP,
+                       f"登录态被平台判定无效（code={code}）：打开 Trae CN 客户端刷新登录后重试",
+                       None, {"raw": body})
     if code not in (None, 0):
         return _result(Status.FAILED, f"查询签到状态失败（code={code}）：{body.get('message', '')}", None, {"raw": body})
 
@@ -279,6 +351,10 @@ def run(client, section: dict, dry_run: bool = False, clicker=None) -> CheckinRe
     code = claim.get("code")
     if code == 0:
         return _result(Status.OK, "签到成功", credits, {"raw": claim})
+    if code in TRAE_AUTH_FAIL_CODES:
+        return _result(Status.NEED_SETUP,
+                       f"领取时登录态失效（code={code}）：打开 Trae CN 客户端刷新登录后重试",
+                       None, {"raw": claim})
     if code in TRAE_BAD_DEVICE_CODES:
         return _result(Status.FAILED,
                        f"领取失败（code={code}）：设备号不匹配，用客户端自动读到的登录态重试", None, {"raw": claim})
@@ -291,7 +367,9 @@ def quota(client, section: dict) -> QuotaSnapshot:
     """读取 Trae 的真实额度用量（只读）。"""
     token = (section.get("token") or "").strip()
     device_id = (section.get("device_id") or "").strip()
-    if not token:
+    if token:
+        token, device_id = prefer_live_token(token, device_id)
+    else:
         state = login_state()
         if state.ok:
             token = str(state.data.get("token") or "")
@@ -389,6 +467,11 @@ SPEC = register(PlatformSpec(
                  "拿到 Cloud-IDE-JWT 和真实设备号，每天直接调用签到接口。"
                  "不需要填令牌；读不到才考虑高级项。"),
     enabled_default=False,
+    batch_mode="runner",
+    capture_credential=capture_credential,
+    verify_credential=verify_credential,
+    account_label=account_label,
+    add_account_hint="先在客户端登录账号A→点抓取凭证→切换到账号B→再抓取，逐个加入",
     login_url="https://www.trae.cn/",
     actions=("login",),
     login_state=login_state,

@@ -1,5 +1,6 @@
 """Qoder：真实活动接口（gateway + Cosy-ClientType）与领取判定。"""
 import copy
+import time
 import unittest
 
 from signin.core.models import Status
@@ -70,7 +71,15 @@ class TriggerTest(unittest.TestCase):
     def test_claimed_campaign_is_recognised(self):
         payload = {"campaigns": [copy.deepcopy(CAMPAIGN_TODAY["campaigns"][0])]}
         payload["campaigns"][0]["claimStatus"] = "CLAIMED"
+        payload["campaigns"][0]["campaignKey"] = f"act-{time.strftime('%Y%m%d')}-448"
         self.assertEqual(qoder._claimed_amount(payload), 100)
+
+    def test_yesterday_claimed_campaign_is_not_today(self):
+        """领过的活动在列表里留 30 天：昨天的 CLAIMED 不能报成「今日已领」。"""
+        payload = {"campaigns": [copy.deepcopy(CAMPAIGN_TODAY["campaigns"][0])]}
+        payload["campaigns"][0]["claimStatus"] = "CLAIMED"
+        payload["campaigns"][0]["campaignKey"] = "act-20261020-008"
+        self.assertIsNone(qoder._claimed_amount(payload))
 
 
 class RunTest(unittest.TestCase):
@@ -102,9 +111,17 @@ class RunTest(unittest.TestCase):
     def test_already_claimed_returns_already_with_credits(self):
         payload = {"campaigns": [copy.deepcopy(CAMPAIGN_TODAY["campaigns"][0])]}
         payload["campaigns"][0]["claimStatus"] = "CLAIMED"
+        payload["campaigns"][0]["campaignKey"] = f"act-{time.strftime('%Y%m%d')}-448"
         result = qoder.run(FakeClient([FakeResponse(200, payload)]), self.section)
         self.assertEqual(result.status, Status.ALREADY)
         self.assertEqual(result.credits, 100)
+
+    def test_stale_claimed_campaign_reports_skip_not_success(self):
+        payload = {"campaigns": [copy.deepcopy(CAMPAIGN_TODAY["campaigns"][0])]}
+        payload["campaigns"][0]["claimStatus"] = "CLAIMED"
+        payload["campaigns"][0]["campaignKey"] = "act-20261020-008"
+        result = qoder.run(FakeClient([FakeResponse(200, payload)]), self.section)
+        self.assertEqual(result.status, Status.SKIPPED)
 
     def test_no_campaign_is_not_a_fake_success(self):
         result = qoder.run(FakeClient([FakeResponse(200, {"campaigns": [], "claimable": False})]),

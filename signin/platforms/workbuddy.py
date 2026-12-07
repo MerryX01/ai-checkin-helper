@@ -39,6 +39,42 @@ def login_state() -> LoginState:
     })
 
 
+# ---------------------------------------------------------------- 多账号（凭证快照）
+def capture_credential() -> LoginState:
+    """抓当前登录凭证存快照。"""
+    state = login_state()
+    if not state.ok:
+        return state
+    data = dict(state.data)
+    uid = str(data.get("uid") or "")
+    if uid:
+        data.setdefault("account_id", uid)
+    return state
+
+
+def verify_credential(client, cred: dict) -> bool:
+    """只读验证凭证可用（查签到活动状态，不触发领取）。"""
+    token = str(cred.get("token") or "").strip()
+    cookie = str(cred.get("cookie") or "").strip()
+    if not token and not cookie:
+        return False
+    try:
+        # activity_status 是只读，返回 dict 即凭证可用（None 表示读不到，不算 401 失效）
+        section = {"base_url": cred.get("base_url") or DEFAULT_BASE_URL,
+                   "cookie": cookie}
+        return activity_status(client, section, token) is not None
+    except Exception:
+        return False
+
+
+def account_label(cred: dict) -> str:
+    uid = str(cred.get("account_id") or cred.get("uid") or "")
+    if uid:
+        return f"…{uid[-4:]}"
+    token = str(cred.get("token") or "")
+    return f"…{token[-4:]}" if token else "WorkBuddy 账号"
+
+
 def _headers(section: dict, token: str) -> dict:
     base = (section.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
     headers = {"Origin": base, "Referer": f"{base}/profile/usage"}
@@ -240,6 +276,11 @@ SPEC = register(PlatformSpec(
     description=("只要在 WorkBuddy 客户端登录过一次，脚本就能从本机加密存储里读出 accessToken，"
                  "每天自动调用签到接口。登录过期时，重新在客户端登录一次即可。"),
     enabled_default=False,
+    batch_mode="runner",
+    capture_credential=capture_credential,
+    verify_credential=verify_credential,
+    account_label=account_label,
+    add_account_hint="先在客户端登录账号A→抓取凭证→切到账号B→再抓取，逐个加入",
     login_url="https://www.codebuddy.cn/",
     actions=("login",),
     login_state=login_state,

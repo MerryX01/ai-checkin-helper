@@ -1,27 +1,29 @@
-"""科技感深色主题：色板 + 颜色插值工具。
+"""简约牛皮纸主题：米棕 / 浅褐色板 + 颜色插值工具。
 
-tkinter 没有 alpha 通道，所有「渐变 / 呼吸 / 扫光」都靠在两个十六进制实色之间
-逐帧插值实现；mix() 是唯一的插值入口，fx.py 与两个窗口都从这里取色。
+整体是一张浅色牛皮纸：暖米底、卡纸面板、浅褐细描边、纸张阴影，
+主色只用一种牛皮棕。不做渐变 / 光晕 / 呼吸 / 扫光，纸纹也是静态的一层。
+mix() 是唯一的插值入口，fx.py / 各窗口都从这里取色。
 """
 
-# 深空科技主题（Tk 无 alpha，全部实色；改这里即全局换肤）
+# 简约牛皮纸：Tk 无 alpha，全部实色
 COLORS = {
-    "bg":         "#0A1120",  # 深空底色
-    "bg_soft":    "#0E1830",  # 次级底色（登录框等）
-    "card":       "#101B33",  # 卡片 / 面板
-    "card_hi":    "#16233F",  # 卡片悬停
-    "inset":      "#0B1426",  # 输入框 / 日志 / 明细等凹陷面
-    "border":     "#1D2B4A",  # 常规描边
-    "border_hi":  "#2E4470",  # 悬停描边
-    "text":       "#D9E4FF",  # 主文本
-    "muted":      "#7688AC",  # 次文本
-    "accent":     "#35B5FF",  # 主色·电光青蓝
-    "accent_dim": "#1D6FB0",  # 主色暗态（呼吸下沿 / 非选中强调）
-    "accent2":    "#8B6CFF",  # 辅色·星云紫
-    "ok":         "#3ED598",
-    "warn":       "#FFB547",
-    "err":        "#FF6E7D",
-    "selection":  "#173565",  # 列表选中底
+    "bg":         "#EADFCB",  # 窗纸底色
+    "bg_soft":    "#E3D6BE",  # 次级底色（说明块 / 表头）
+    "card":       "#F8F2E4",  # 卡纸 / 面板
+    "card_hi":    "#F2EAD8",  # 卡纸悬停 / 次按钮按下
+    "inset":      "#FCF8EF",  # 输入框 / 日志 / 明细
+    "border":     "#CDBA9C",  # 常规描边
+    "border_hi":  "#AE9370",  # 悬停描边
+    "text":       "#3B3228",  # 主文本·深褐墨
+    "muted":      "#7C6A53",  # 次文本
+    "accent":     "#8A6A46",  # 主色·牛皮棕
+    "accent_dim": "#BFA98A",  # 主色暗态（禁用 / 次级强调）
+    "accent2":    "#6E5334",  # 主色悬停
+    "ok":         "#4C7A54",
+    "warn":       "#946A1E",
+    "err":        "#9E4A3C",
+    "selection":  "#E6D5B8",  # 列表选中底
+    "shadow":     "#D3C0A2",  # 纸面投影
 }
 
 
@@ -50,7 +52,10 @@ def shade(color: str, factor: float) -> str:
 
 
 def wave(t: float, period: float, pause: float = 0.0) -> float:
-    """0→1→0 的平滑往复：升/降各占一半，起点终点各停留 pause 秒。"""
+    """0→1→0 的平滑往复：升/降各占一半，起点终点各停留 pause 秒。
+
+    牛皮纸主题不用它做界面动效，仅保留给 fx 引擎与单测。
+    """
     if period <= 0:
         return 0.0
     span = period - 2 * pause
@@ -65,7 +70,7 @@ def wave(t: float, period: float, pause: float = 0.0) -> float:
 
 
 def loop(t: float, period: float) -> float:
-    """0→1 的循环波（扫光用，单向往复）。"""
+    """0→1 的循环波（保留给 fx 引擎与单测）。"""
     if period <= 0:
         return 0.0
     return (t % period) / period

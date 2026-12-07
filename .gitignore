@@ -4,12 +4,15 @@ cookie.txt
 cookies.txt
 *.cookie
 logs/
+accounts/
+backups/
 *.log
 *.log.*
 *.jsonl
 __pycache__/
 *.pyc
 .trae/
+.workbuddy/
 .env
 .env.*
 *.key
@@ -28,6 +31,13 @@ env/
 *.egg-info/
 .eggs/
 
+# 本地草稿 Markdown（仅根目录散落的临时笔记；README.md / CHANGELOG.md / docs/ 正式文档仍跟踪）
+/draft-*.md
+/*-draft.md
+/notes.md
+/备忘*.md
+/草稿*.md
+
 # 编辑器 / 测试缓存
 .pytest_cache/
 .mypy_cache/
@@ -43,3 +53,6 @@ coverage.xml
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 本地 3D 素材工程（章鱼 IP，独立项目，不入本仓库）
+octopus-ai-3d/

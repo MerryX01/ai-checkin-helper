@@ -1,14 +1,16 @@
-﻿# 注册 / 删除 Windows 每日签到定时任务
+﻿# 注册 / 删除某个平台的 Windows 每日签到定时任务
 # 用法：
-#   powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1 -Time 09:05
-#   powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1 -Remove
+#   powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1 -Time 09:05 -Platform qoder
+#   powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1 -Remove -Platform qoder
 param(
     [string]$Time = '10:10',
+    [Parameter(Mandatory=$true)][string]$Platform,
     [switch]$Remove
 )
 
 $ErrorActionPreference = 'Stop'
-$TaskName = 'SignInDailyCheckin'
+$BaseName = 'SignInDailyCheckin'
+$TaskName = $BaseName + '_' + $Platform
 $Root = Split-Path -Parent $PSScriptRoot
 $Vbs = Join-Path $PSScriptRoot 'run_hidden.vbs'
 
@@ -28,10 +30,11 @@ if (-not (Test-Path -LiteralPath $Vbs)) {
     exit 2
 }
 
-# /F 保证重复执行是幂等的（同名任务直接覆盖）
-$Action = 'wscript.exe "' + $Vbs + '"'
-Write-Output "注册任务：$TaskName  每天 $Time  动作：$Action"
+# 无黑窗拉起 vbs，并把平台传进去：vbs → run_daily.ps1 -Platform → run.py run --only <平台>
+$Action = 'wscript.exe "' + $Vbs + '" ' + $Platform
+Write-Output "注册任务：$TaskName  每天 $Time  平台：$Platform  动作：$Action"
 
+# /F 保证重复执行是幂等的（同名任务直接覆盖）
 & schtasks.exe /Create /TN $TaskName /TR $Action /SC DAILY /ST $Time /F
 $code = $LASTEXITCODE
 if ($code -eq 0) {
