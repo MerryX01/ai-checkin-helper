@@ -10,6 +10,8 @@ except ImportError:  # pragma: no cover - 精简 Python 没有 tkinter
 
 from signin import platforms
 from signin.services import settings
+from signin.ui.theme import COLORS
+from signin.ui.theme import COLORS
 
 
 def _pump(app, seconds=0.35):
@@ -62,9 +64,10 @@ class TaskGridTest(unittest.TestCase):
         })
         _pump(self.app, 0.2)
         self.assertIn("10:10", self.app.panel_cards["trae"]["sched"].cget("text"))
-        self.assertEqual(self.app.panel_cards["trae"]["sched"].cget("fg"), "#3EE8A8")
+        # 颜色跟主题走，不写死色值（主题换过色也不需要改测试）
+        self.assertEqual(self.app.panel_cards["trae"]["sched"].cget("fg"), COLORS["ok"])
         self.assertIn("未确认", self.app.panel_cards["workbuddy"]["sched"].cget("text"))
-        self.assertEqual(self.app.panel_cards["workbuddy"]["sched"].cget("fg"), "#FF7A8A")
+        self.assertEqual(self.app.panel_cards["workbuddy"]["sched"].cget("fg"), COLORS["err"])
 
     def test_dry_run_checkbox_removed(self):
         found = []

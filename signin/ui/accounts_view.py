@@ -38,7 +38,6 @@ class AccountsManager:
         self._build_styles()
         self._build_layout()
         self._reload()
-        self.fx.fade_in(self.win, ms=220)
 
     # ------------------------------------------------------------ 基础
     def _center(self, w, h):
@@ -50,15 +49,20 @@ class AccountsManager:
     def _build_styles(self):
         style = ttk.Style(self.win)
         style.configure("Acc.Treeview", background=COLORS["card"], foreground=COLORS["text"],
-                        fieldbackground=COLORS["card"], font=self.app.font(9), rowheight=self.app.P(30))
+                        fieldbackground=COLORS["card"], font=self.app.font(9), rowheight=self.app.P(30),
+                        borderwidth=0)
         style.configure("Acc.Treeview.Heading", background=COLORS["bg_soft"],
-                        foreground=COLORS["muted"], font=self.app.font(9, True))
-        style.map("Acc.Treeview", background=[("selected", COLORS["accent_dim"])])
+                        foreground=COLORS["muted"], font=self.app.font(9, True), relief="flat")
+        style.map("Acc.Treeview", background=[("selected", COLORS["selection"])],
+                  foreground=[("selected", COLORS["text"])])
+        style.configure("TCombobox", fieldbackground=COLORS["card"], background=COLORS["card"],
+                        foreground=COLORS["text"], arrowcolor=COLORS["muted"],
+                        bordercolor=COLORS["border"])
 
     def _build_layout(self):
         head = tk.Frame(self.win, bg=COLORS["bg"])
         head.pack(fill="x", padx=self.app.P(20), pady=(self.app.P(18), 0))
-        tk.Label(head, text="账号管理", font=self.app.font(16, True), bg=COLORS["bg"],
+        tk.Label(head, text="账号管理", font=self.app.font(14, True), bg=COLORS["bg"],
                  fg=COLORS["text"], anchor="w").pack(fill="x")
         tk.Label(head, text="逐个账号在客户端登录后点「抓取当前账号」，凭证加密保存在本机；签到时从快照读取，不依赖客户端当前登录。",
                  font=self.app.font(9), bg=COLORS["bg"], fg=COLORS["muted"],

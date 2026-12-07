@@ -249,6 +249,7 @@ class TaskInfo:
         self.error = error                # 查询失败时的原因
         self.action = ""                  # 任务动作（要运行什么）
         self.status = ""                  # 任务状态（准备就绪 / 运行中）
+        self.stale = False                # 动作里的程序路径已不存在（项目被移动/改名）
 
     @property
     def ok(self) -> bool:
@@ -265,9 +266,30 @@ class TaskInfo:
             return f"查询失败：{self.error}"
         if not self.registered:
             return "未挂载"
+        if self.stale:
+            return "已挂载但程序路径失效（项目被移动过）：点「设置定时任务」重建"
         if self.next_run:
             return f"已挂载 · 下次 {self.next_run}"
         return "已挂载"
+
+
+_ACTION_PATH_RE = re.compile(r'"([^"]+\.(?:exe|vbs|ps1|bat|cmd))"|([A-Za-z]:\\[^\s"]+\.(?:exe|vbs|ps1|bat|cmd))',
+                             re.IGNORECASE)
+
+
+def action_program(action: str) -> str:
+    """从计划任务的「要运行的任务」里取出被调用的程序/脚本路径（取不到返回空串）。"""
+    text = str(action or "")
+    m = _ACTION_PATH_RE.search(text)
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or "").strip()
+
+
+def action_is_stale(action: str) -> bool:
+    """任务动作指向的程序已经不存在（典型原因：把项目文件夹挪了位置）。"""
+    path = action_program(action)
+    return bool(path) and not Path(path).exists()
 
 
 def _parse_schtasks(text: str) -> TaskInfo:
@@ -297,23 +319,39 @@ def _parse_schtasks(text: str) -> TaskInfo:
     return info
 
 
+def _decode_console(raw) -> str:
+    """计划任务输出在不同控制台代码页下编码不同（UTF-8 / GBK / OEM），逐个试。"""
+    if not raw:
+        return ""
+    if isinstance(raw, str):        # 测试里直接喂文本
+        return raw
+    for enc in ("utf-8", "mbcs", "oem"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 def task_info(platform: str) -> TaskInfo:
     """查询某个平台的计划任务状态；任何异常都转成 TaskInfo(error=...)，不让界面崩。"""
     import subprocess
     if not str(platform).strip():
         return TaskInfo(error="未指定平台")
     try:
-        # schtasks 输出控制台 OEM 编码（中文系统是 GBK）；UTF-8 环境下硬解会炸读取线程，
-        # 用 mbcs + replace 双保险：解码错也不抛。
+        # 不能写死编码：中文路径在同一台机器上也可能被 UTF-8 / GBK 两种代码页输出，
+        # 硬解会让「签到助手.exe」变成乱码路径，进而误判成「路径失效」。
         out = subprocess.run(["schtasks", "/Query", "/TN", task_name(platform), "/FO", "LIST", "/V"],
-                             capture_output=True, encoding="mbcs", errors="replace", timeout=10)
+                             capture_output=True, timeout=10)
     except Exception as e:
         return TaskInfo(error=f"{type(e).__name__}: {e}")
     # pythonw 下没有控制台，stdout/stderr 可能是 None，不能直接 splitlines
-    text = "".join(part for part in (out.stdout, out.stderr) if part)
+    text = _decode_console(out.stdout or b"") + _decode_console(out.stderr or b"")
     if out.returncode != 0:
         return TaskInfo(registered=False)
-    return _parse_schtasks(text)
+    info = _parse_schtasks(text)
+    info.stale = action_is_stale(info.action)
+    return info
 
 
 def task_state(platform: str) -> str:

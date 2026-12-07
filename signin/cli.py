@@ -71,8 +71,15 @@ def cmd_check(cfg: dict, verbose: bool = False) -> int:
             raw = str(section.get(cred.key) or "")
             if cred.kind == "path":
                 shown = apps.resolve_doubao(raw) or "—（未找到客户端）"
+            elif raw:
+                shown = config.redact(raw)
+            elif spec.login_state is not None:
+                # 令牌是可选高级项：配置里空着不代表没登录，客户端能自动读就用客户端的
+                state = spec.detect_login()
+                shown = (f"已登录 {state.account}（自动读取）" if state.ok and state.account
+                         else "已登录（凭证自动读取）" if state.ok else "—（缺凭证）")
             else:
-                shown = config.redact(raw) if raw else "—（缺凭证）"
+                shown = "—（缺凭证）"
         elif spec.login_state is not None:
             state = spec.detect_login()
             if state.ok:
@@ -90,13 +97,20 @@ def cmd_check(cfg: dict, verbose: bool = False) -> int:
           f"type={n.get('type')} url={config.redact(n.get('url', '')) or '—'}")
     # 每个平台单独一条定时任务：逐个查状态列出来
     print(f"  {pad('定时任务', 12)}（每个平台独立）")
+    stale: list[str] = []
     for spec in platforms.all_specs():
         try:
             info = settings_mod.task_info(spec.key)
             line = info.status_text()
+            if info.stale:
+                stale.append(spec.key)
         except Exception as e:
             line = f"查询失败：{type(e).__name__}"
         print(f"    {pad(spec.label, 12)} {line}")
+    if stale:
+        print("  ⚠ 有定时任务指向已经不存在的程序（多半是项目文件夹被移动过）：")
+        print("     python run.py repair-tasks        一键按原时间重建")
+        print("     （直接打开界面也会自动重建）")
     print("-" * 60)
     print("下一步：python run.py                  # 真正签到")
     print("        python run.py run --dry-run    # 只看会发哪些请求")
@@ -324,8 +338,71 @@ def cmd_uninstall_task(args) -> int:
 
 
 # ------------------------------------------------------------------ 其它
-def cmd_ui() -> int:
+def repair_stale_tasks(cfg: dict, quiet: bool = False) -> list[str]:
+    """把「动作指向的程序已不存在」的定时任务按原时间原地重建。
+
+    项目文件夹被移动/改名后，计划任务仍指向旧路径，每天触发都会 0x80070002 失败；
+    这里用当前程序路径重建，时间优先沿用任务里已登记的时刻。
+    """
+    fixed: list[str] = []
+    for spec in platforms.all_specs():
+        try:
+            info = settings_mod.task_info(spec.key)
+        except Exception:
+            continue
+        if not info.registered or not info.stale:
+            continue
+        when = info.time_text or settings_mod.schedule_of(cfg, spec.key).get("time") or config.DEFAULT_TIME
+        cmd = _rebuild_command(spec.key, info, when)
+        if not cmd or _missing_script(cmd):
+            continue
+        try:
+            rc = subprocess.call(cmd)
+        except OSError:
+            rc = -1
+        if rc == 0:
+            fixed.append(spec.key)
+            if not quiet:
+                print(f"已重建定时任务：{settings_mod.task_name(spec.key)} 每天 {when}")
+    return fixed
+
+
+def _rebuild_command(platform: str, info, when: str) -> list[str]:
+    """按原任务的运行方式重建命令：原来直接跑 exe 的仍跑 exe，原来走脚本的仍走脚本。"""
+    program = settings_mod.action_program(info.action)
+    if program.lower().endswith(".exe"):
+        # 项目搬家时 exe 也跟着搬：按相对位置找现在的 exe
+        candidate = ROOT / "dist" / Path(program).name
+        frozen = settings_mod._frozen_exe()
+        if not candidate.exists() and frozen:
+            candidate = Path(frozen)
+        if candidate.exists():
+            action = f'"{candidate}" run --only {platform} --no-notify --source scheduled'
+            return ["schtasks", "/Create", "/SC", "DAILY", "/ST", when,
+                    "/TN", settings_mod.task_name(platform), "/TR", action, "/F"]
+    return settings_mod.task_command(str(ROOT), when, platform)
+
+
+def cmd_repair_tasks(cfg: dict, args) -> int:
+    fixed = repair_stale_tasks(cfg, quiet=bool(getattr(args, "dry_run", False)))
+    if not fixed:
+        print("没有发现路径失效的定时任务，无需修复")
+        return 0
+    if getattr(args, "dry_run", False):
+        print("需要重建：" + "、".join(LABELS.get(k, k) for k in fixed))
+        return 0
+    print("已修复 " + "、".join(LABELS.get(k, k) for k in fixed))
+    return 0
+
+
+def cmd_ui(cfg: dict | None = None) -> int:
     from .ui import app as ui_app
+    if cfg:
+        # 打开界面时顺手把搬家后失效的定时任务接回新路径，用户不用手动重设
+        try:
+            repair_stale_tasks(cfg, quiet=True)
+        except Exception:
+            pass
     return ui_app.main([])
 
 
@@ -377,6 +454,8 @@ def main(argv=None) -> int:
     p_uninstall = sub.add_parser("uninstall-task", help="删除某个平台的定时任务")
     p_uninstall.add_argument("--platform", default="", help="平台 key，如 qoder（必填）")
     p_uninstall.add_argument("--dry-run", action="store_true")
+    p_repair = sub.add_parser("repair-tasks", help="重建指向已失效路径的定时任务")
+    p_repair.add_argument("--dry-run", action="store_true", help="只列出需要重建的任务")
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "run"
@@ -386,7 +465,7 @@ def main(argv=None) -> int:
     if cmd == "platforms":
         return cmd_platforms()
     if cmd == "ui":
-        return cmd_ui()
+        return cmd_ui(config.load(args.config))
 
     cfg = config.load(args.config)
 
@@ -416,5 +495,7 @@ def main(argv=None) -> int:
         return cmd_install_task(args)
     if cmd == "uninstall-task":
         return cmd_uninstall_task(args)
+    if cmd == "repair-tasks":
+        return cmd_repair_tasks(cfg, args)
     parser.print_help()
     return 2

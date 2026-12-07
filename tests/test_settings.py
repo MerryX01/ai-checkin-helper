@@ -296,5 +296,27 @@ class TaskCommandTest(unittest.TestCase):
         self.assertEqual(settings.schedule_of(out, 'qoder')['enabled'], False)
 
 
+class TaskPathTest(unittest.TestCase):
+    """项目文件夹搬家后，计划任务仍指向旧路径：要能识别出来并提示重建。"""
+
+    def test_extracts_exe_path(self):
+        action = '"C:\\Old\\dist\\签到助手.exe" run --only trae --source scheduled'
+        self.assertEqual(settings.action_program(action), 'C:\\Old\\dist\\签到助手.exe')
+
+    def test_extracts_vbs_path(self):
+        action = 'wscript.exe C:\\Old\\scripts\\run_hidden.vbs trae'
+        self.assertEqual(settings.action_program(action), 'C:\\Old\\scripts\\run_hidden.vbs')
+
+    def test_missing_program_is_stale(self):
+        self.assertTrue(settings.action_is_stale('C:\\no-such-dir-xyz\\a.exe run --only trae'))
+        self.assertFalse(settings.action_is_stale(f'"{os.sys.executable}" run'))
+
+    def test_stale_status_text_asks_to_rebuild(self):
+        info = settings.TaskInfo(registered=True, next_run='2026/12/8 9:40:00')
+        info.stale = True
+        self.assertIn('重建', info.status_text())
+        self.assertFalse(settings.TaskInfo(registered=True).stale)
+
+
 if __name__ == '__main__':
     unittest.main()

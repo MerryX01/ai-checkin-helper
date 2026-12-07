@@ -3,9 +3,9 @@
 面板完全由平台注册表生成：注册一个新平台，界面自动多出一张卡片和一个设置面板，
 这里不需要任何改动。
 """
-import math
 import os
 import queue
+import random
 import subprocess
 import sys
 import threading
@@ -66,7 +66,6 @@ class SignInApp:
         self._recheck_busy = False
         self.login_cache: dict[str, object] = {}
         self.show_advanced = False
-        self._pulsed_card = None
         self.queue: queue.Queue = queue.Queue()
         self.current = platforms.all_specs()[0].key if platforms.all_specs() else ""
         self.running = False
@@ -91,9 +90,9 @@ class SignInApp:
         self._load_timeline()  # 启动即从磁盘加载执行记录，打开应用即可见
         self._refresh_cards()
         self.root.bind("<FocusIn>", self._sync_today_results)
+        self.root.bind("<Configure>", self._on_root_configure)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.fx.fade_in(self.root, ms=340, rise=self.P(24))
-        self._boot_stagger()
+        # 牛皮纸风格：不做渐显、错峰点亮、前景动效，窗口直接以最终状态出现
         # 定时任务真实状态：启动就查一次，开界面即知道每个平台挂没挂
         self._refresh_task_state()
         # 常驻队列轮询：任务状态查询独立于签到，不能只在 running 时才消费
@@ -167,31 +166,34 @@ class SignInApp:
 
     # ------------------------------------------------------------ 布局
     def _build_layout(self) -> None:
-        """设计图布局：4 列平台卡片网格 + 底部操作栏 + 日志区。
+        """牛皮纸布局：标题栏 + 平台卡片网格 + 底部操作栏 + 执行记录。
 
         每个平台一张卡，卡上直接显示自己的定时任务状态；
-        卡片配色沿用海洋青蓝主题（不是设计图的纯黑）。
+        卡片列数随窗口宽度自适应（4/3/2/1 列），小屏也能读。
         """
         self.root.grid_columnconfigure(0, weight=1)
-        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_rowconfigure(0, weight=0)
         self.root.grid_rowconfigure(1, weight=0)
-        self.root.grid_rowconfigure(2, weight=0, minsize=self.P(110))
+        self.root.grid_rowconfigure(2, weight=0)
+        self.root.grid_rowconfigure(3, weight=1, minsize=self.P(120))
+
+        self._build_header()
 
         body = tk.Frame(self.root, bg=COLORS["bg"])
-        body.grid(row=0, column=0, sticky="nsew", padx=self.P(20), pady=(self.P(78), 0))
+        body.grid(row=1, column=0, sticky="new", padx=self.P(24), pady=(self.P(12), 0))
         body.grid_columnconfigure(0, weight=1)
-        body.grid_rowconfigure(1, weight=1)
+        body.grid_rowconfigure(1, weight=0)
 
-        # 顶部：进度 + 平台卡片网格（4 列）
+        # 顶部：进度 + 平台卡片网格（列数自适应）
         head = tk.Frame(body, bg=COLORS["bg"])
-        head.grid(row=0, column=0, sticky="ew", pady=(0, self.P(8)))
-        self.progress_label = tk.Label(head, text="", font=self.font(9, True),
-                                       bg=COLORS["bg"], fg=COLORS["accent"], anchor="w")
+        head.grid(row=0, column=0, sticky="ew", pady=(0, self.P(10)))
+        self.progress_label = tk.Label(head, text="", font=self.font(9), bg=COLORS["bg"],
+                                       fg=COLORS["text"], anchor="w")
         self.progress_label.pack(side="left")
         for text, state in (("全不选", False), ("全选", True)):
             link = tk.Label(head, text=text, font=self.font(8), bg=COLORS["bg"],
                             fg=COLORS["accent"], cursor="hand2")
-            link.pack(side="right", padx=(self.P(10), 0))
+            link.pack(side="right", padx=(self.P(12), 0))
             link.bind("<Button-1>", lambda _e, s=state: self._set_all(s))
             link.bind("<Enter>", lambda _e, w=link: w.configure(fg=COLORS["accent2"]))
             link.bind("<Leave>", lambda _e, w=link: w.configure(fg=COLORS["accent"]))
@@ -203,10 +205,11 @@ class SignInApp:
         self.cards_holder = grid
         for spec in platforms.all_specs():
             self._build_grid_card(spec)
+        self._grid_cols = 4
 
         # 底部操作栏
         actions = tk.Frame(self.root, bg=COLORS["bg"])
-        actions.grid(row=1, column=0, sticky="ew", padx=self.P(20), pady=(self.P(10), self.P(4)))
+        actions.grid(row=2, column=0, sticky="ew", padx=self.P(24), pady=(self.P(12), self.P(6)))
         self.run_button = self._button(actions, "全部签到", self._run_clicked, primary=True)
         self.run_button.pack(side="left")
         self._button(actions, "账号管理", self._open_accounts, primary=False).pack(side="left", padx=(self.P(8), 0))
@@ -218,22 +221,18 @@ class SignInApp:
 
         # 执行记录：一条连续时间线（旧在上、新在下，打开即可见，自动滚到最新）
         self._build_timeline()
-        self._run_idle_fx()
 
-    # ------------------------------------------------------------ 背景画布
+    # ------------------------------------------------------------ 纸纹
     def _build_backdrop(self) -> None:
-        """全窗背景画布：最先创建 = 垫在最底层，所有面板都压在它上面。
+        """整窗垫一层极淡的纸纹：静态颗粒 + 横向纤维，只在尺寸变化时重画一次。
 
-        动效预算（性能红线）：
-        - 静态层（渐变 / 极光光晕 / 青蓝网格 / 标题文字）只在窗口尺寸变化时重画一次；
-        - 动画只有十几个 2-3px 的上升粒子，逐像素去重，单帧几乎零重绘。
+        Tk 没有 alpha，纹理靠把底色和深褐按很小的比例混出来，肉眼是「纸的颗粒感」。
+        画布最先创建 = 压在所有面板下面，只在留白处露出来。
         """
-        import random
         self.backdrop = tk.Canvas(self.root, bg=COLORS["bg"], highlightthickness=0, bd=0)
         self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
         self.backdrop.bind("<Configure>", self._on_backdrop_configure)
         self._bd_size = (0, 0)
-        self._rnd = random.Random(20261117)
 
     def _on_backdrop_configure(self, event) -> None:
         if event.width < 80 or event.height < 60:
@@ -246,164 +245,124 @@ class SignInApp:
             self.backdrop.delete("all")
         except tk.TclError:
             return
+        rnd = random.Random(20261207)  # 固定种子：每次打开纹理一致，不"闪"
+        # 1) 细颗粒
+        for _ in range(1400):
+            x = rnd.uniform(0, w)
+            y = rnd.uniform(0, h)
+            d = rnd.uniform(0.8, 1.8)
+            col = theme.mix(COLORS["bg"], "#8A7355", rnd.uniform(0.03, 0.09))
+            self.backdrop.create_oval(x, y, x + d, y + d, fill=col, outline="")
+        # 2) 几条极淡的横向纤维
+        for _ in range(16):
+            y = rnd.uniform(0, h)
+            col = theme.mix(COLORS["bg"], "#A99270", rnd.uniform(0.03, 0.07))
+            self.backdrop.create_line(0, y, w, y + rnd.uniform(-2, 2), fill=col)
 
-        # 1) 纵向海渊渐变：亮海面 → 海底
-        bands = 36
-        for i in range(bands):
-            t = i / (bands - 1)
-            if t < 0.45:
-                col = theme.mix("#0E2C4A", COLORS["bg"], t / 0.45)
-            else:
-                col = theme.mix(COLORS["bg"], "#061725", (t - 0.45) / 0.55)
-            y0 = t * h
-            self.backdrop.create_rectangle(0, y0, w, (t + 1) / bands * h + 0.5,
-                                           fill=col, outline="")
-        # 2) 两团极光光晕（同心圆环近似径向渐变，静态一次画完）
-        self._glow(0.30 * w, 0.16 * h, 0.42 * w, 0.36 * h, "#2B8FB8", strength=0.40)
-        self._glow(0.82 * w, 0.80 * h, 0.36 * w, 0.32 * h, "#2FBFAE", strength=0.30)
-        # 3) 极淡的青蓝参考网格
-        grid_col = theme.mix(COLORS["bg"], COLORS["accent"], 0.07)
-        step = self.P(56)
-        x = step
-        while x < w:
-            self.backdrop.create_line(x, 0, x, h, fill=grid_col)
-            x += step
-        y = step
-        while y < h:
-            self.backdrop.create_line(0, y, w, y, fill=grid_col)
-            y += step
+    # ------------------------------------------------------------ 响应式
+    def _on_root_configure(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        self._reflow_cards(event.width)
 
-        # 4) 标题区直接画在背景上（无面板遮挡，极光直接衬在标题后面）
-        font_title = self.font(18, True)
-        font_sub = self.font(9)
-        font_small = self.font(8)
-        self.backdrop.create_text(self.P(24), self.P(10), anchor="nw", text=TITLE_PREFIX,
-                                  font=font_title, fill=COLORS["text"])
-        self.backdrop.create_text(self.P(24), self.P(46), anchor="nw",
-                                  text="勾选要挂的平台，填好凭证，一键签到；也可以设成每天定点自动跑",
-                                  font=font_sub, fill=COLORS["muted"])
-        self.backdrop.create_text(w - self.P(24), self.P(10), anchor="ne",
-                                  text="配置：" + self.path, font=font_small, fill=COLORS["muted"])
-        self.backdrop.create_text(w - self.P(24), self.P(30), anchor="ne",
-                                  text=f"v{VERSION}", font=font_small, fill=COLORS["muted"])
-        self.backdrop.create_text(w - self.P(24), self.P(50), anchor="ne",
-                                  text="打开项目文件夹", font=font_small, fill=COLORS["accent"],
-                                  tags=("openlink",))
-        self.backdrop.tag_bind("openlink", "<Button-1>", lambda _e: self._open_project_dir())
-        self.backdrop.tag_bind("openlink", "<Enter>",
-                               lambda _e: (self.backdrop.itemconfigure("openlink", fill=COLORS["accent2"]),
-                                           self.backdrop.configure(cursor="hand2")))
-        self.backdrop.tag_bind("openlink", "<Leave>",
-                               lambda _e: (self.backdrop.itemconfigure("openlink", fill=COLORS["accent"]),
-                                           self.backdrop.configure(cursor="")))
-        self._start_particles(w, h)
+    def _reflow_cards(self, width: int | None = None) -> None:
+        """按窗口宽度在 4 / 3 / 2 / 1 列之间重排平台卡片。"""
+        if not self.panel_cards:
+            return
+        width = width or self.root.winfo_width()
+        unit = max(1, self.P(250) + self.P(12))
+        cols = max(1, min(4, width // unit))
+        if cols == getattr(self, "_grid_cols", None):
+            return
+        self._grid_cols = cols
+        for c in range(4):
+            self.cards_holder.grid_columnconfigure(
+                c, weight=1 if c < cols else 0, uniform="card" if c < cols else "")
+        for i, spec in enumerate(platforms.all_specs()):
+            entry = self.panel_cards.get(spec.key)
+            if not entry:
+                continue
+            row, col = i // cols, i % cols
+            for widget in (entry.get("shadow"), entry["card"]):
+                if widget is None:
+                    continue
+                try:
+                    widget.grid_configure(row=row, column=col)
+                except tk.TclError:
+                    pass
 
-    def _glow(self, cx, cy, rx, ry, color, strength=0.4, rings=6) -> None:
-        """同心椭圆近似径向渐变；先画外环再画内环，内环自然盖在上面。"""
-        for k in range(rings - 1, -1, -1):
-            f = 0.30 + 0.70 * k / max(1, rings - 1)
-            a = strength * (1 - k / max(1, rings - 1)) ** 1.6
-            fill = theme.mix(COLORS["bg"], color, a)
-            self.backdrop.create_oval(cx - rx * f, cy - ry * f, cx + rx * f, cy + ry * f,
-                                      fill=fill, outline="")
+    # ------------------------------------------------------------ 标题栏
+    def _build_header(self) -> None:
+        """标题 + 副标题 + 版本/配置路径/打开文件夹，一条 1px 分隔线收尾。"""
+        head = tk.Frame(self.root, bg=COLORS["bg"])
+        head.grid(row=0, column=0, sticky="ew", padx=self.P(24), pady=(self.P(16), 0))
+        head.grid_columnconfigure(0, weight=1)
 
-    def _start_particles(self, w, h) -> None:
-        """上升粒子：海里缓缓上浮的发光小点（动效只此一种，逐像素去重）。"""
-        rnd = self._rnd
-        self._particles = []
-        for _ in range(12):
-            r = rnd.uniform(1.2, 2.6)
-            item = self.backdrop.create_oval(-10, -10, -8, -8,
-                                             fill=rnd.choice((COLORS["accent"], COLORS["accent2"],
-                                                              "#BFFAFF")),
-                                             outline="",
-                                             stipple="gray50" if r > 1.8 else "")
-            self._particles.append({
-                "item": item, "r": r,
-                "x": rnd.uniform(0.03, 0.97) * w,
-                "y": rnd.uniform(0, h),
-                "vy": rnd.uniform(9, 22),
-                "sway": rnd.uniform(6, 16),
-                "phase": rnd.uniform(0, 6.283),
-            })
-        last_pos: dict = {}
-        last_t = [None]
+        tk.Label(head, text=TITLE_PREFIX, font=self.font(13, True), bg=COLORS["bg"],
+                 fg=COLORS["text"], anchor="w").grid(row=0, column=0, sticky="w")
+        tk.Label(head, text="勾选要挂的平台，填好凭证，一键签到；也可以给每个平台设每天定点自动跑",
+                 font=self.font(9), bg=COLORS["bg"], fg=COLORS["muted"], anchor="w").grid(
+            row=1, column=0, sticky="w", pady=(self.P(3), 0))
 
-        def job(t):
-            if last_t[0] is None:
-                last_t[0] = t
-            dt = min(0.2, t - last_t[0])
-            last_t[0] = t
-            canvas = self.backdrop
-            try:
-                for p in self._particles:
-                    p["y"] -= p["vy"] * dt
-                    if p["y"] < -6:
-                        p["y"] = h + 6
-                    x = p["x"] + p["sway"] * math.sin(t * 0.6 + p["phase"])
-                    ix, iy = int(x), int(p["y"])
-                    if last_pos.get(id(p)) == (ix, iy):
-                        continue
-                    last_pos[id(p)] = (ix, iy)
-                    canvas.coords(p["item"], ix - p["r"], iy - p["r"], ix + p["r"], iy + p["r"])
-            except tk.TclError:
-                return False
-            return True
-        self.fx.add(job, key="particles")
+        right = tk.Frame(head, bg=COLORS["bg"])
+        right.grid(row=0, column=1, rowspan=2, sticky="e")
+        meta = tk.Frame(right, bg=COLORS["bg"])
+        meta.pack(anchor="e")
+        link = tk.Label(meta, text="打开项目文件夹", font=self.font(8), bg=COLORS["bg"],
+                        fg=COLORS["accent"], cursor="hand2")
+        link.pack(side="left", padx=(0, self.P(10)))
+        link.bind("<Button-1>", lambda _e: self._open_project_dir())
+        link.bind("<Enter>", lambda _e: link.configure(fg=COLORS["accent2"]))
+        link.bind("<Leave>", lambda _e: link.configure(fg=COLORS["accent"]))
+        tk.Label(meta, text=f"v{VERSION}", font=self.font(8), bg=COLORS["bg"],
+                 fg=COLORS["muted"]).pack(side="left")
+        tk.Label(right, text="配置 " + self.path, font=self.font(8), bg=COLORS["bg"],
+                 fg=COLORS["muted"], anchor="e").pack(anchor="e", pady=(self.P(3), 0))
 
-    def _run_idle_fx(self) -> None:
-        """「立即签到」待机呼吸：主色 ↔ 辅色，慢节奏。"""
-        self.fx.pulse(self.run_button, "bg", COLORS["accent"], COLORS["accent_dim"],
-                      period=3.2, pause=0.7, key="run")
+        tk.Frame(head, bg=COLORS["border"], height=1).grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(self.P(10), 0))
 
+    # ------------------------------------------------------------ 按钮
     def _button(self, parent, text, command, primary: bool):
-        btn = tk.Button(parent, text=text, command=command, font=self.font(9),
-                        bd=0, cursor="hand2",
-                        bg=COLORS["accent"] if primary else COLORS["card"],
-                        fg="#FFFFFF" if primary else COLORS["text"],
-                        activebackground=COLORS["accent2"] if primary else COLORS["card_hi"],
-                        activeforeground="#FFFFFF" if primary else COLORS["text"],
-                        highlightthickness=0 if primary else 1,
-                        highlightbackground=COLORS["border"],
-                        padx=self.P(14), pady=self.P(5))
-        # 悬停过渡：主按钮漂向辅色，次按钮亮面 + 描边提亮
-        if primary:
-            btn.bind("<Enter>", lambda _e: self.fx.transition(btn, "bg", COLORS["accent"],
-                                                              COLORS["accent2"], ms=140))
-            btn.bind("<Leave>", lambda _e: self.fx.transition(btn, "bg", COLORS["accent2"],
-                                                              COLORS["accent"], ms=140))
-        else:
-            btn.bind("<Enter>", lambda _e: (self.fx.transition(btn, "bg", COLORS["card"],
-                                                               COLORS["card_hi"], ms=120),
-                                            self.fx.transition(btn, "border", COLORS["border"],
-                                                               COLORS["border_hi"], ms=120)))
-            btn.bind("<Leave>", lambda _e: (self.fx.transition(btn, "bg", COLORS["card_hi"],
-                                                               COLORS["card"], ms=120),
-                                            self.fx.transition(btn, "border", COLORS["border_hi"],
-                                                               COLORS["border"], ms=120)))
-        return btn
+        """平面按钮：主按钮实色牛皮棕，次按钮浅纸底细描边；不要渐变和位移。"""
+        return tk.Button(
+            parent, text=text, command=command, font=self.font(9),
+            bd=0, relief="flat", cursor="hand2",
+            bg=COLORS["accent"] if primary else COLORS["inset"],
+            fg="#FFFFFF" if primary else COLORS["text"],
+            activebackground=COLORS["accent2"] if primary else COLORS["card_hi"],
+            activeforeground="#FFFFFF" if primary else COLORS["text"],
+            disabledforeground=COLORS["muted"],
+            highlightthickness=0 if primary else 1,
+            highlightbackground=COLORS["border"],
+            padx=self.P(14), pady=self.P(5))
 
     def _build_grid_card(self, spec, index: int = 0) -> None:
-        """设计图卡片：编号 + 名称 + 开关 / 状态 / 账号信息 / 定时状态 / 立即签到。"""
+        """平台卡片：编号 + 名称 + 开关 / 状态 / 账号信息 / 定时状态 / 签到按钮。"""
         idx = platforms.all_specs().index(spec) + 1
+        row, col = (idx - 1) // 4, (idx - 1) % 4
+        # 纸面投影：同格里先垫一层更深的底，卡片盖在上面，右下露出 3px 柔边
+        shadow = tk.Frame(self.cards_holder, bg=COLORS["shadow"])
+        shadow.grid(row=row, column=col, sticky="nsew",
+                    padx=(self.P(3), self.P(9)), pady=(self.P(3), self.P(9)))
         card = tk.Frame(self.cards_holder, bg=COLORS["card"], highlightthickness=1,
                         highlightbackground=COLORS["border"], cursor="hand2")
-        card.grid(row=(idx - 1) // 4, column=(idx - 1) % 4, sticky="nsew",
-                  padx=(0, self.P(10)), pady=(0, self.P(10)))
+        card.grid(row=row, column=col, sticky="nsew",
+                  padx=(0, self.P(12)), pady=(0, self.P(12)))
         card.grid_columnconfigure(1, weight=1)
 
         # 第一行：编号 + 名称 + 开关
         top = tk.Frame(card, bg=COLORS["card"])
         top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=self.P(10), pady=(self.P(9), 0))
-        badge = tk.Label(top, text=f"{idx:02d}", font=self.font(8, True), bg=COLORS["border"],
-                         fg=COLORS["text"], padx=self.P(4))
+        badge = tk.Label(top, text=f"{idx:02d}", font=self.font(8), bg=COLORS["card_hi"],
+                         fg=COLORS["muted"], padx=self.P(4))
         badge.pack(side="left")
         name = tk.Label(top, text=spec.label, font=self.font(10, True), bg=COLORS["card"],
                         fg=COLORS["text"], anchor="w", cursor="hand2")
         name.pack(side="left", padx=(self.P(6), 0))
 
         chk_var = tk.BooleanVar(value=bool(self.form["enabled"][spec.key]))
-        toggle = tk.Label(top, text="●" if chk_var.get() else "○", font=self.font(13, True),
+        toggle = tk.Label(top, text="启用" if chk_var.get() else "停用", font=self.font(8),
                           bg=COLORS["card"], fg=COLORS["accent"] if chk_var.get() else COLORS["muted"],
                           cursor="hand2")
         toggle.pack(side="right")
@@ -419,8 +378,8 @@ class SignInApp:
                           fg=COLORS["muted"], anchor="w")
         detail.grid(row=2, column=0, columnspan=3, sticky="w", padx=self.P(10), pady=(self.P(3), 0))
 
-        # 第四行：定时任务状态（可点击设置）——设计图要求直观展示
-        sched = tk.Label(card, text="○ 当前未设置定时任务", font=self.font(8),
+        # 第四行：定时任务状态（可点击设置）
+        sched = tk.Label(card, text="未设置定时任务", font=self.font(8),
                          bg=COLORS["card"], fg=COLORS["muted"], anchor="w", cursor="hand2")
         sched.grid(row=3, column=0, columnspan=3, sticky="w", padx=self.P(10), pady=(self.P(6), 0))
         sched.bind("<Button-1>", lambda _e, k=spec.key: self._open_schedule(k))
@@ -447,66 +406,20 @@ class SignInApp:
         card.bind("<Leave>", lambda _e, k=spec.key: self._card_hover(k, False))
 
         self.panel_cards[spec.key] = {
-            "card": card, "check": chk_var, "mark": toggle, "status": status,
-            "name": name, "detail": detail, "sched": sched, "st_pulsing": None,
+            "card": card, "shadow": shadow, "check": chk_var, "mark": toggle, "status": status,
+            "name": name, "detail": detail, "sched": sched,
         }
 
     def _card_hover(self, key: str, entered: bool) -> None:
+        """悬停只把描边提亮一档，选中卡保持主色描边。"""
         entry = self.panel_cards.get(key)
-        if entry is None:
-            return
-        selected = key == self.current
-        bg_to, bg_from = (COLORS["card_hi"], COLORS["card"]) if entered else (COLORS["card"], COLORS["card_hi"])
-        self.fx.transition(entry["card"], "bg", bg_from, bg_to, ms=130, key=("hover-bg", key))
-        if not selected:
-            b_to, b_from = (COLORS["border_hi"], COLORS["border"]) if entered else (COLORS["border"], COLORS["border_hi"])
-            self.fx.transition(entry["card"], "border", b_from, b_to, ms=130, key=("hover-bd", key))
-
-    def _boot_stagger(self) -> None:
-        """软件级启动序列：平台卡先隐入底色，再逐张错峰点亮。
-
-        与能量条的「通电」扫光同期发生——现代桌面软件 opening 的感觉。
-        点亮期间 _refresh_cards 跳过视觉写入，避免和过渡动画打架。
-        """
-        self._booting = True
-        for i, spec in enumerate(platforms.all_specs()):
-            entry = self.panel_cards[spec.key]
-            try:
-                entry["card"].configure(bg=COLORS["bg"], highlightbackground=COLORS["bg"])
-                entry["mark"].configure(fg=COLORS["bg"])
-                entry["name"].configure(fg=COLORS["bg"])
-                entry["status"].configure(fg=COLORS["bg"])
-            except tk.TclError:
-                continue
-            self.root.after(340 + i * 90, lambda k=spec.key: self._boot_reveal(k))
-        self.root.after(340 + len(platforms.all_specs()) * 90 + 320, self._boot_done)
-
-    def _boot_reveal(self, key: str) -> None:
-        entry = self.panel_cards.get(key)
-        if entry is None:
+        if entry is None or key == self.current:
             return
         try:
-            on = entry["check"].get()
-            text, color = self._card_status(key)
-            entry["status"].configure(text=f"● {text}" if text else "")
+            entry["card"].configure(
+                highlightbackground=COLORS["border_hi"] if entered else COLORS["border"])
         except tk.TclError:
-            return
-        self.fx.transition(entry["card"], "bg", COLORS["bg"], COLORS["card"],
-                           ms=240, key=("boot-bg", key))
-        self.fx.transition(entry["card"], "border", COLORS["bg"], COLORS["border"],
-                           ms=240, key=("boot-bd", key))
-        self.fx.transition(entry["mark"], "fg", COLORS["bg"],
-                           COLORS["accent"] if on else COLORS["muted"],
-                           ms=240, key=("boot-mk", key))
-        self.fx.transition(entry["name"], "fg", COLORS["bg"], COLORS["text"],
-                           ms=240, key=("boot-nm", key))
-        self.fx.transition(entry["status"], "fg", COLORS["bg"], color,
-                           ms=240, key=("boot-st", key))
-
-    def _boot_done(self) -> None:
-        self._booting = False
-        self._pulsed_card = None
-        self._refresh_cards()
+            pass
 
     # ------------------------------------------------------------ 卡片交互
     def _sync_today_results(self, event=None) -> None:
@@ -555,38 +468,20 @@ class SignInApp:
         for spec in platforms.all_specs():
             entry = self.panel_cards[spec.key]
             entry["check"].set(bool(self.form["enabled"][spec.key]))
-            if getattr(self, "_booting", False):
-                continue  # 启动序列接管视觉，过渡结束由 _boot_done 统一收尾
             on = entry["check"].get()
-            entry["mark"].configure(text="●" if on else "○",
+            entry["mark"].configure(text="启用" if on else "停用",
                                     fg=COLORS["accent"] if on else COLORS["muted"])
             text, color = self._card_status(spec.key)
-            entry["status"].configure(text=f"● {text}" if text else "", fg=color)
+            entry["status"].configure(text=text, fg=color)
             # 账号信息行
             entry["detail"].configure(text=self._card_detail(spec.key))
             # 定时任务行：每个平台独立，未勾选平台不能设置
             entry["sched"].configure(text=self._card_schedule_text(spec.key),
                                      fg=self._card_schedule_color(spec.key))
-            # 选中卡的描边交给呼吸灯；换卡时同 key 自动顶掉旧灯
-            if spec.key == self.current and self._pulsed_card != spec.key:
-                if self._pulsed_card and self._pulsed_card in self.panel_cards:
-                    try:
-                        old = self.panel_cards[self._pulsed_card]["card"]
-                        old.configure(highlightbackground=COLORS["border"], bg=COLORS["card"])
-                    except tk.TclError:
-                        pass
-                self.fx.pulse(entry["card"], "border", COLORS["accent_dim"], COLORS["accent"],
-                              period=2.2, pause=0.5, key="card-border")
-                self._pulsed_card = spec.key
-            # 就绪/成功状态：绿点呼吸；其他状态收掉呼吸恢复静态
-            if color == COLORS["ok"] and not entry["st_pulsing"]:
-                self.fx.pulse(entry["status"], "fg", COLORS["ok"],
-                              theme.mix(COLORS["ok"], COLORS["bg"], 0.45),
-                              period=1.8, pause=0.5, key=("st", spec.key))
-                entry["st_pulsing"] = True
-            elif color != COLORS["ok"] and entry["st_pulsing"]:
-                self.fx.cancel(("st", spec.key))
-                entry["st_pulsing"] = False
+            # 选中的卡用 1px 主色描边标出（不做呼吸）
+            entry["card"].configure(
+                highlightbackground=COLORS["accent"] if spec.key == self.current
+                else COLORS["border"])
 
         enabled = settings.enabled_platforms(self.form)
         ready = [p for p in enabled if settings.ready(self.form, p)]
@@ -627,11 +522,11 @@ class SignInApp:
     def _card_schedule_text(self, key: str) -> str:
         info = (self.task_infos or {}).get(key)
         if info is not None and info.error:
-            return "⚠ 定时任务状态未确认"
+            return "定时任务状态未确认"
         if info is not None and info.registered:
             when = info.time_text or ""
-            return f"⏰ 每天 {when} 自动签到" if when else "⏰ 已设置定时任务"
-        return "○ 当前未设置定时任务"
+            return f"每天 {when} 自动签到" if when else "已设置定时任务"
+        return "未设置定时任务"
 
     def _card_schedule_color(self, key: str) -> str:
         info = (self.task_infos or {}).get(key)
@@ -723,7 +618,7 @@ class SignInApp:
 
         head = tk.Frame(self.detail, bg=COLORS["card"])
         head.pack(fill="x", padx=self.P(20), pady=(self.P(20), 0))
-        tk.Label(head, text=spec.label, font=self.font(15, True), bg=COLORS["card"],
+        tk.Label(head, text=spec.label, font=self.font(13, True), bg=COLORS["card"],
                  fg=COLORS["text"], anchor="w").pack(fill="x")
         tk.Label(head, text=spec.description, font=self.font(9), bg=COLORS["card"],
                  fg=COLORS["muted"], anchor="w", justify="left",
@@ -783,12 +678,7 @@ class SignInApp:
                          highlightcolor=COLORS["accent"],
                          show="*" if fld.kind == "secret" else "")
         entry.grid(row=row, column=1, sticky="ew", pady=(self.P(8), 0), ipady=self.P(3))
-        entry.bind("<FocusIn>", lambda _e: self.fx.transition(entry, "border",
-                                                              COLORS["border"], COLORS["accent"],
-                                                              ms=150, key=("focus", id(entry))))
-        entry.bind("<FocusOut>", lambda _e: self.fx.transition(entry, "border",
-                                                               COLORS["accent"], COLORS["border"],
-                                                               ms=150, key=("focus", id(entry))))
+        # 聚焦提示交给 highlightcolor（Tk 原生），不做颜色过渡动画
 
         buttons = tk.Frame(parent, bg=COLORS["card"])
         buttons.grid(row=row, column=2, sticky="w", padx=(self.P(8), 0), pady=(self.P(8), 0))
@@ -1135,15 +1025,15 @@ class SignInApp:
         win.resizable(False, False)
         self._center_window(win, self.P(460), self.P(330))
 
-        tk.Label(win, text=f"{spec.label} · 每天自动签到", font=self.font(12, True),
-                 bg=COLORS["card"], fg=COLORS["accent"]).pack(anchor="w", padx=self.P(20), pady=(self.P(18), 0))
+        tk.Label(win, text=f"{spec.label} · 每天自动签到", font=self.font(11, True),
+                 bg=COLORS["card"], fg=COLORS["text"]).pack(anchor="w", padx=self.P(20), pady=(self.P(18), 0))
 
         # 当前状态：直观展示
         if registered:
-            state_text = f"● 已设置定时任务 · 每天 {info.time_text or sched['time']}"
+            state_text = f"已设置 · 每天 {info.time_text or sched['time']}"
             state_color = COLORS["ok"]
         else:
-            state_text = "○ 当前未设置定时任务"
+            state_text = "当前未设置定时任务"
             state_color = COLORS["muted"]
         state_label = tk.Label(win, text=state_text, font=self.font(10, True),
                                bg=COLORS["card"], fg=state_color, anchor="w")
@@ -1182,7 +1072,7 @@ class SignInApp:
             if code == 0:
                 self.cfg = settings.set_schedule(self.cfg, key, True, want)
                 settings.save_config(self.path, self.cfg)
-                state_label.configure(text=f"● 已设置定时任务 · 每天 {want}", fg=COLORS["ok"])
+                state_label.configure(text=f"已设置 · 每天 {want}", fg=COLORS["ok"])
                 hint.configure(text="")
             win.destroy()
 
@@ -1293,11 +1183,7 @@ class SignInApp:
         self.running = True
         self.run_only = list(only) if only else None
         self.last_dry_run = bool(dry_run)
-        self.run_button.configure(state="disabled")
-        self.fx.cancel("run")
-        self.fx.dots(self.run_button, "执行中", fg="#FFFFFF", key="run-dots")
-        self.fx.pulse(self.run_button, "bg", COLORS["accent"], COLORS["accent2"],
-                      period=1.1, pause=0.0, key="run")
+        self.run_button.configure(state="disabled", text="执行中…", bg=COLORS["accent_dim"])
         self.status_var.set("")
         self._clear_log()
         names = self.run_only or settings.enabled_platforms(self.form)
@@ -1367,10 +1253,7 @@ class SignInApp:
         if not results:
             self._log("没有平台被执行（可能都没勾选，或都缺配置）", "muted")
         self.running = False
-        self.fx.cancel("run")
-        self.fx.cancel("run-dots")
-        self.run_button.configure(state="normal", text="立即签到", bg=COLORS["accent"])
-        self._run_idle_fx()
+        self.run_button.configure(state="normal", text="全部签到", bg=COLORS["accent"])
         self._refresh_cards()
 
     # ------------------------------------------------------------ 日志
@@ -1378,18 +1261,9 @@ class SignInApp:
         import datetime
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
         self.log.configure(state="normal")
-        self.log.insert("end", f"[{stamp}] {text}\n", (tag, "flash"))
-        end = self.log.index("end-1c")
+        self.log.insert("end", f"[{stamp}] {text}\n", (tag,))
         self.log.see("end")
         self.log.configure(state="disabled")
-        # 新行先亮一下主色，320ms 后沉回本色（flash 优先级高于业务 tag）
-        self.root.after(320, lambda: self._unflash(end))
-
-    def _unflash(self, end: str) -> None:
-        try:
-            self.log.tag_remove("flash", f"{end} linestart", end)
-        except tk.TclError:
-            pass
 
     def _clear_log(self) -> None:
         self.log.configure(state="normal")
@@ -1400,7 +1274,7 @@ class SignInApp:
     def _build_timeline(self) -> None:
         """单一连续时间线：历史 + 实时日志都在同一个 Text，不再分 Tab。"""
         wrap = tk.Frame(self.root, bg=COLORS["bg"])
-        wrap.grid(row=2, column=0, sticky="nsew", padx=self.P(20), pady=(0, self.P(14)))
+        wrap.grid(row=3, column=0, sticky="nsew", padx=self.P(24), pady=(0, self.P(16)))
         wrap.grid_columnconfigure(0, weight=1)
         wrap.grid_rowconfigure(1, weight=1)
 
@@ -1408,7 +1282,7 @@ class SignInApp:
         bar = tk.Frame(wrap, bg=COLORS["bg"])
         bar.grid(row=0, column=0, sticky="ew", pady=(0, self.P(3)))
         tk.Label(bar, text="执行记录", font=self.font(9, True), bg=COLORS["bg"],
-                 fg=COLORS["accent"]).pack(side="left")
+                 fg=COLORS["text"]).pack(side="left")
         self.timeline_days = tk.StringVar(value="7")
         self.timeline_source = tk.StringVar(value="all")
         self.timeline_links: list = []
@@ -1433,7 +1307,7 @@ class SignInApp:
         self.log.configure(yscrollcommand=scroll.set)
         for _tag, _color in (("muted", COLORS["muted"]), ("ok", COLORS["ok"]),
                              ("err", COLORS["err"]), ("warn", COLORS["warn"]),
-                             ("title", COLORS["accent"]), ("flash", COLORS["text"])):
+                             ("title", COLORS["text"])):
             self.log.tag_configure(_tag, foreground=_color)
         self.log.configure(state="disabled")
 
